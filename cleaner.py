@@ -8,9 +8,14 @@ Win11 C盘垃圾清理 + 磁盘分析工具
   4. 重复文件查找(MD5 哈希)
 
 UI: 微信风格(白底 + 微信绿 + 圆角卡片),4 个 Tab 切换。
-运行: 需要管理员权限(双击会自动请求 UAC)
+运行: 需要管理员权限(双击会自动请求 UAC);命令行模式(--scan/--clean)无管理员也能跑用户级清理。
 依赖: 仅 Python 3.8+ 标准库
 作者: Mavis
+
+本机档案 (2026-10-22 起):
+  machine_profile.py 存放这台电脑专用的清理规则 —— 保护名单、本机专属清理项、
+  应用缓存自动发现规则、旧版本残留规则。规则来自实测,不是猜的。
+  引擎侧只认「路径前缀级保护 + 精确豁免 + 目标级跳过」三件套。
 """
 
 import os
@@ -32,10 +37,71 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+# ====================== 本机档案(可选依赖) ======================
+# machine_profile.py 与 cleaner.py 同目录。缺失时降级为「无本机规则」,
+# 工具仍能以通用模式运行(不因档案丢失而无法启动)。
+try:
+    import machine_profile as _mp
+except Exception:                                    # pragma: no cover
+    _mp = None
+
+
+class _NullProfile:
+    """machine_profile 缺失时的降级替身。"""
+
+    PROFILE_VERSION = "0.0"
+    PROFILE_BUILT = "-"
+    PROFILE_NOTE = "未找到 machine_profile.py,当前为通用模式"
+
+    @staticmethod
+    def detect_machine():
+        return {"matched": False, "detected_apps": [], "hostname": "", "username": ""}
+
+    @staticmethod
+    def protect_prefixes():
+        return []
+
+    @staticmethod
+    def allowlist_paths():
+        return []
+
+    @staticmethod
+    def is_allowlisted(path):
+        return False
+
+    @staticmethod
+    def is_protected(path):
+        return False
+
+    @staticmethod
+    def locked_app_hint(path):
+        return ""
+
+    @staticmethod
+    def machine_target_specs():
+        return []
+
+    # 档案缺失时的兜底常量(app_cache 自动发现用)
+    CACHE_DIR_NAMES = frozenset({"Cache", "Code Cache", "GPUCache", "DawnCache",
+                                 "ShaderCache", "blob_storage", "CachedData",
+                                 "CachedExtensionVSIXs", "Crashpad", "logs"})
+    CACHE_SUBDIR_NAMES = frozenset({"CacheStorage", "ScriptCache"})
+    DESCEND_NAMES = frozenset({"User Data", "Default", "Partitions", "WebStorage",
+                               "Network", "Service Worker"})
+    SKIP_PROFILE_ROOTS = frozenset({"Programs", "Microsoft", "Temp", "TempState"})
+
+    @staticmethod
+    def expand(path):
+        return os.path.normpath(os.path.expandvars(os.path.expanduser(path)))
+
+
+if _mp is None:
+    _mp = _NullProfile()
+
 # ====================== 全局常量 ======================
 
 APP_NAME = "绿色垃圾文件清理器"
-APP_VERSION = "3.3.0"
+APP_VERSION = "4.0.0"
 
 # ====================== 日志系统 ======================
 # 日志写入 %APPDATA%\GreenCleaner\green_cleaner.log
@@ -98,6 +164,7 @@ class Level(str, Enum):
     SAFE = "safe"
     CAUTION = "caution"
     ADVANCED = "advanced"
+    LOCAL = "local"     # 本机专属(按这台电脑实测定制,默认勾选)
 
 
 class Kind(str, Enum):
@@ -105,6 +172,8 @@ class Kind(str, Enum):
     FILES = "files"
     WILD_TEMP = "wild_temp"
     COMMAND = "command"
+    APP_CACHE = "app_cache"        # 在应用根目录下自动发现缓存子目录
+    KEEP_NEWEST = "keep_newest"    # 目录名带版本号,每组只保留最新,其余可清
 
 
 @dataclass
@@ -114,15 +183,19 @@ class CleanTarget:
     字段:
       id              唯一标识
       name            UI 显示名
-      level           safe/caution/advanced(枚举)
+      level           safe/caution/advanced/local(枚举)
       desc            描述(UI tooltip / 日志)
-      kind            files / wild_temp / command(枚举)
+      kind            files / wild_temp / command / app_cache / keep_newest(枚举)
       paths           files 类型使用
       roots           wild_temp 类型使用
       patterns        wild_temp 类型使用(文件名通配)
       min_age_days    wild_temp 年龄阈值(天)
       min_size        wild_temp 大小阈值(字节)
       command_id      command 类型:AllowedCommand 表里的注册 id
+      source          builtin(通用) / machine(本机档案) —— UI 上打标
+      scan_roots      app_cache / keep_newest 类型:扫描根目录
+      cache_dir_names app_cache 类型:要识别的缓存目录名(留空=用档案默认集)
+      keep_pattern    keep_newest 类型:版本目录名正则(需含命名组 rev)
     """
     id: str
     name: str
@@ -135,6 +208,10 @@ class CleanTarget:
     min_age_days: int = 7
     min_size: int = 50 * 1024 * 1024
     command_id: str = ""
+    source: str = "builtin"
+    scan_roots: list = field(default_factory=list)
+    cache_dir_names: list = field(default_factory=list)
+    keep_pattern: str = ""
 
     def __post_init__(self):
         # 容忍字符串入参(原 dict 是字符串)
@@ -162,6 +239,16 @@ class CleanTarget:
                 raise ValueError(f"command 类型必须显式提供 command_id: id={self.id}")
             if build_allowed_command(self.command_id) is None:
                 raise ValueError(f"command_id 未授权: {self.command_id!r} (id={self.id})")
+        if self.kind == Kind.APP_CACHE:
+            if not self.scan_roots:
+                raise ValueError(f"app_cache 缺 scan_roots: id={self.id}")
+        if self.kind == Kind.KEEP_NEWEST:
+            if not self.scan_roots:
+                raise ValueError(f"keep_newest 缺 scan_roots: id={self.id}")
+            if not self.keep_pattern:
+                raise ValueError(f"keep_newest 缺 keep_pattern: id={self.id}")
+            if "rev" not in self.keep_pattern:
+                raise ValueError(f"keep_newest 的 pattern 必须含命名组 rev: id={self.id}")
 
     # 向后兼容:原有 dict 风格的访问 `t["id"]` / `t.get("level")` / `t.get("kind", "files")` 全部沿用
     def __getitem__(self, key):
@@ -214,6 +301,18 @@ class AllowedCommand:
         "vss_shadow_cleanup",
         "vssadmin", "delete", "shadows", "/for=C:", "/oldest", "/quiet",
     )
+    # 2026-10-22 实战补充:WinSxS 与系统自带磁盘清理。
+    # DISM 两条的耗时参考:/startcomponentcleanup 约 173s,叠加 /resetbase 约 37s。
+    DISM_COMPONENT_CLEANUP = (
+        "dism_component_cleanup",
+        "dism", "/online", "/cleanup-image", "/startcomponentcleanup", "/norestart",
+    )
+    DISM_RESETBASE = (
+        "dism_resetbase",
+        "dism", "/online", "/cleanup-image", "/startcomponentcleanup",
+        "/resetbase", "/norestart",
+    )
+    CLEANMGR_SAGERUN = ("cleanmgr_sagerun", "cleanmgr", "/sagerun:8888", "/verylowdisk")
 
     _TABLE = {}
 
@@ -1110,12 +1209,67 @@ _CLEAN_TARGET_SPECS = [
         "level": "advanced",
         "desc": "⚠ 删除 C 盘最旧的卷影副本(系统还原点)。会大幅释放空间,但**会丢失可恢复的系统还原点**",
     },
+    # ====== 三-3、组件存储与系统缓存(2026-10-22 实战补充) ======
+    {
+        "id": "dism_component_cleanup",
+        "name": "WinSxS 组件存储清理",
+        "kind": "command",
+        "command_id": "dism_component_cleanup",
+        "level": "advanced",
+        "desc": "⚠ 用 DISM /StartComponentCleanup 回收被取代的 Windows 更新组件(约 173 秒,实测 16.5GB→11.3GB)。"
+                "已装的更新仍可卸载,只是不再能『卸载更新回退』到被替换的版本",
+    },
+    {
+        "id": "dism_resetbase",
+        "name": "WinSxS 彻底回收 (ResetBase)",
+        "kind": "command",
+        "command_id": "dism_resetbase",
+        "level": "advanced",
+        "desc": "⚠⚠ 在组件清理基础上进一步删除所有旧版本组件(约 37 秒,额外释放 1-4 GB)。"
+                "**不可逆:此后已安装的 Windows 更新无法再卸载回滚**",
+    },
+    {
+        "id": "cleanmgr_sagerun",
+        "name": "Windows 磁盘清理 (系统自带)",
+        "kind": "command",
+        "command_id": "cleanmgr_sagerun",
+        "level": "advanced",
+        "desc": "调用系统自带磁盘清理,清掉 Windows 升级残留、错误报告、缩略图等(带 180 秒超时保护)",
+    },
+    {
+        "id": "font_cache",
+        "name": "系统字体缓存",
+        "paths": [r"C:\Windows\ServiceProfiles\LocalService\AppData\Local\FontCache"],
+        "level": "advanced",
+        "desc": "字体缓存文件(直接删文件,**不停 FontCache 服务**——停该服务会阻塞挂起,2026-10-22 踩过)",
+    },
+    {
+        "id": "delivery_optimization_cache",
+        "name": "传递优化 (Delivery Optimization) 缓存",
+        "paths": [r"C:\Windows\SoftwareDistribution\DeliveryOptimization"],
+        "level": "advanced",
+        "desc": "Windows 更新分发用的传递优化缓存(直接删文件,不停 DoSvc 服务)",
+    },
+    {
+        "id": "windows_update_cache",
+        "name": "Windows 更新下载缓存",
+        "paths": [r"C:\Windows\SoftwareDistribution\Download"],
+        "level": "advanced",
+        "desc": "已下载但未安装的更新包。删除后 Windows Update 会重新下载",
+    },
 ]
 
 # 把 spec dict 列表转为 CleanTarget dataclass 列表;模块加载时即校验。
 # 任何缺字段、非法 kind/level、未授权 command_id 都会立即 raise。
-CLEAN_TARGETS = [CleanTarget(**spec) for spec in _CLEAN_TARGET_SPECS]
+#
+# 本机档案(2026-10-22 起):machine_profile.py 里的 MACHINE_TARGETS 会被合并进来,
+# 构成第 4 档「本机专属」。通用内置项与本机项共用同一张表、同一条执行链路。
+_ALL_SPECS = list(_CLEAN_TARGET_SPECS) + list(_mp.machine_target_specs())
+CLEAN_TARGETS = [CleanTarget(**spec) for spec in _ALL_SPECS]
 assert all_targets_valid(CLEAN_TARGETS), "CLEAN_TARGETS 校验失败"
+
+# 便于 UI / CLI 区分「本机专属」项
+MACHINE_TARGET_IDS = {t.id for t in CLEAN_TARGETS if t.get("source") == "machine"}
 
 PROTECTED_NAMES = {
     "desktop.ini", "thumbs.db", "pagefile.sys", "hiberfil.sys",
@@ -1252,9 +1406,16 @@ def save_whitelist(wl: dict):
 
 
 def is_whitelisted(path: str, wl: dict) -> bool:
-    """判断文件是否在白名单中(扩展名匹配或路径前缀匹配)。"""
-    if not wl:
-        return False
+    """判断文件是否受保护(命中扩展名、用户路径前缀,或本机档案保护前缀)。
+
+    判定顺序(2026-10-22 实战修正):
+      1) 扩展名/文件名保护 —— 优先级最高,即使是精确豁免路径也不删 .env 这类文件
+      2) 精确豁免(path_exceptions / 本机 DELETE_ALLOWLIST)—— 命中即**不保护**,
+         允许删除。这条是为了解决「保护名单按目录粒度声明,导致同目录下的
+         垃圾(如 Downloads 里的安装包)也被挡掉、报告显示 0 释放」的粒度陷阱
+      3) 用户自定义路径前缀
+      4) 本机档案保护前缀(路径前缀级,不是文件名级)
+    """
     p_obj = Path(path)
     name = p_obj.name
     name_lower = name.lower()
@@ -1268,7 +1429,7 @@ def is_whitelisted(path: str, wl: dict) -> bool:
         for s in suffixes:
             all_exts.append(s.lower())
         # 也存完整文件名(用于 "id_rsa" 这种)
-    for protected in wl.get("extensions", []):
+    for protected in (wl or {}).get("extensions", []):
         prot = protected.strip().lower()
         if not prot:
             continue
@@ -1280,12 +1441,42 @@ def is_whitelisted(path: str, wl: dict) -> bool:
             # 形如 "id_rsa" / "id_dsa" → 完整文件名匹配
             if name_lower == prot:
                 return True
-    # 路径前缀匹配
+    # 2) 精确豁免:本机档案的 DELETE_ALLOWLIST 优先级高于路径前缀保护
+    if _mp.is_allowlisted(path):
+        return False
+    # 3) 路径前缀匹配(用户自定义)
     path_lower = path.lower().replace("\\", "/")
-    for prefix in wl.get("path_prefixes", []):
+    for prefix in (wl or {}).get("path_prefixes", []):
         if path_lower.startswith(prefix.lower().replace("\\", "/")):
             return True
+    # 4) 本机档案保护前缀
+    if _mp.is_protected(path):
+        return True
     return False
+
+
+def is_protected_path(path: str) -> bool:
+    """目标级保护判断:整项跳过用(而不是只做文件级过滤)。
+
+    这是 2026-10-22 实战踩出来的「保护规则粒度陷阱」的正解:
+    保护名单按**目录**粒度声明(例如整目录保护 Downloads、云盘目录),
+    但同一目录下确实存在需要清理的垃圾(安装包、下载包)。
+    如果只有文件级过滤,这类目标会被静默跳过 —— 报告里显示 0 释放,
+    看起来像删过,实际一个没删。
+
+    精确豁免(DELETE_ALLOWLIST)优先于目录保护,保证「受保护目录下的
+    已核对垃圾」仍然能删。
+    """
+    if not path:
+        return False
+    if _mp.is_allowlisted(path):
+        return False
+    return _mp.is_protected(path)
+
+
+def locked_app_hint(path: str) -> str:
+    """猜测是哪个程序锁住了该路径(用于提示用户关闭后重跑)。"""
+    return _mp.locked_app_hint(path)
 
 # ====================== 工具函数 ======================
 
@@ -2012,10 +2203,178 @@ def _scan_wild_temp(target: dict, cancel=None) -> dict:
     return {"size": total_size, "files": len(paths), "paths": paths}
 
 
+def _version_key(text: str) -> tuple:
+    """把版本串转成可比较的元组:150.0.7871.5438 → (150,0,7871,5438)。
+
+    不能用字符串比较:\"150.0.7871.5384\" < \"150.0.7871.5438\" 在字典序下成立,
+    但 \"9.0\" > \"10.0\"。按数字段切分才能得到正确的版本序。
+    """
+    return tuple(int(x) for x in re.findall(r"\d+", text or ""))
+
+
+def _discover_cache_dirs(root: Path, cache_names: set, descend_names: set,
+                         subdir_names: set, max_depth: int = 4) -> list:
+    """在 root 下自动发现缓存目录。
+
+    做法:有界 BFS,只在「像配置目录」的名字上继续下钻,命中缓存目录名就收手。
+    这样既能覆盖到 Chrome 的 User Data\\Profile 1\\Cache 这种深路径,
+    又不会把整个 AppData 翻一遍。
+
+    返回 [Path, ...]
+    """
+    found = []
+    if not root.exists():
+        return found
+    stack = [(root, 0)]
+    seen = set()
+    while stack:
+        d, depth = stack.pop()
+        key = str(d).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            entries = list(os.scandir(d))
+        except (PermissionError, OSError):
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            name = e.name
+            child = Path(e.path)
+            if name in cache_names or name in subdir_names:
+                found.append(child)
+                continue                      # 缓存目录不再下钻
+            if depth >= max_depth:
+                continue
+            if name in descend_names or name.startswith("Profile"):
+                stack.append((child, depth + 1))
+    return found
+
+
+def _scan_app_cache(target: dict, cancel=None) -> dict:
+    """app_cache 类型:在 scan_roots 下自动发现所有应用的缓存目录。
+
+    本机装了 100+ 个 Electron / VSCode 系应用,逐个硬编码缓存路径根本维护不动。
+    实测单这一项就覆盖了 132 个缓存目录、约 1.6 GB。
+    """
+    scan_roots = target.get("scan_roots") or []
+    custom = target.get("cache_dir_names") or []
+    if custom:
+        cache_names = set(custom)
+        subdir_names = set()
+        descend_names = set()
+    else:
+        cache_names = set(_mp.CACHE_DIR_NAMES) if hasattr(_mp, "CACHE_DIR_NAMES") else set()
+        subdir_names = set(_mp.CACHE_SUBDIR_NAMES) if hasattr(_mp, "CACHE_SUBDIR_NAMES") else set()
+        descend_names = set(_mp.DESCEND_NAMES) if hasattr(_mp, "DESCEND_NAMES") else set()
+
+    paths = []
+    total = 0
+    seen = set()
+    for raw in scan_roots:
+        rp = Path(expand_path(raw))
+        if not rp.exists():
+            continue
+        # scan_root 本身若就是应用根(如 微信开发者工具\User Data),先看它自己
+        roots = [rp]
+        if rp.is_dir() and not custom:
+            # %LOCALAPPDATA% / %APPDATA% 这类:逐个子目录当应用根
+            try:
+                for child in os.scandir(rp):
+                    if child.is_dir(follow_symlinks=False):
+                        if child.name in _mp.SKIP_PROFILE_ROOTS:
+                            continue
+                        roots.append(Path(child.path))
+            except (PermissionError, OSError):
+                pass
+        for root in roots:
+            if cancel is not None and cancel.is_set():
+                return {"size": total, "files": len(paths), "paths": paths,
+                        "exists": bool(paths), "kind": "app_cache"}
+            for d in _discover_cache_dirs(root, cache_names, descend_names, subdir_names):
+                k = str(d).lower()
+                if k in seen:
+                    continue
+                # 保护名单优先:命中就不算可清
+                if is_protected_path(str(d)):
+                    continue
+                seen.add(k)
+                try:
+                    size, _cnt = calculate_dir_size(d)
+                except Exception:
+                    size = 0
+                if size <= 0:
+                    continue
+                paths.append(str(d))
+                total += size
+    return {"size": total, "files": len(paths), "paths": paths,
+            "exists": bool(paths), "kind": "app_cache"}
+
+
+def _scan_keep_newest(target: dict, cancel=None) -> dict:
+    """keep_newest 类型:目录名形如「家族名-版本号」,每组只保留版本号最大的。
+
+    例:ms-playwright 下有 chromium-1243 / chromium-1217 / firefox-1511 ...
+    同一家族只留最新的,其余是升级残留(本机实测约 3 GB)。
+    """
+    scan_roots = target.get("scan_roots") or []
+    pattern = target.get("keep_pattern") or ""
+    rx = re.compile(pattern)
+    paths = []
+    total = 0
+    for raw in scan_roots:
+        rp = Path(expand_path(raw))
+        if not rp.exists() or not rp.is_dir():
+            continue
+        if cancel is not None and cancel.is_set():
+            break
+        # 家族 → [(版本键, 目录名, 路径)]
+        groups = {}
+        try:
+            children = list(os.scandir(rp))
+        except (PermissionError, OSError):
+            continue
+        for e in children:
+            if not e.is_dir(follow_symlinks=False):
+                continue
+            m = rx.match(e.name)
+            if not m:
+                continue
+            rev = m.group("rev")
+            try:
+                fam = m.groupdict().get("family") or rx.sub("", e.name)
+            except (IndexError, re.error):
+                fam = e.name
+            groups.setdefault(fam, []).append((_version_key(rev), e.name, Path(e.path)))
+        for fam, items in groups.items():
+            if len(items) < 2:
+                continue                      # 只有一个,没得删
+            items.sort(key=lambda x: x[0], reverse=True)
+            keep = items[0]
+            for _key, _name, p in items[1:]:
+                if is_protected_path(str(p)):
+                    continue
+                try:
+                    size, _cnt = calculate_dir_size(p)
+                except Exception:
+                    size = 0
+                if size <= 0:
+                    continue
+                paths.append(str(p))
+                total += size
+    return {"size": total, "files": len(paths), "paths": paths,
+            "exists": bool(paths), "kind": "keep_newest"}
+
+
 def _estimate_command_target(target: dict) -> dict:
     """估算 command 类型 target 的释放空间(扫描阶段用)。
     - hibernation_disable: hiberfil.sys 大小
     - vss_shadow_cleanup: 不可预测,返回 0 但 exists=True
+    - dism_*: 不可预测(取决于组件存储里有多少可回收的旧版本),返回 0 但 exists=True
     """
     tid = target.get("id", "")
     if tid == "hibernation_disable":
@@ -2029,13 +2388,51 @@ def _estimate_command_target(target: dict) -> dict:
                 pass
         return {"size": 0, "files": 0, "paths": [],
                 "exists": False, "kind": "command"}
-    if tid == "vss_shadow_cleanup":
-        # 卷影副本空间无法预先估算,但动作可执行
+    if tid in ("vss_shadow_cleanup", "dism_component_cleanup",
+               "dism_resetbase", "cleanmgr_sagerun"):
+        # 这些动作无法预先估算空间,但动作可执行
         return {"size": 0, "files": 1, "paths": [],
                 "exists": True, "kind": "command"}
     # 未知 command 类型
     return {"size": 0, "files": 0, "paths": [],
             "exists": True, "kind": "command"}
+
+
+# DISM 组件清理的实测耗时:/startcomponentcleanup 约 173s,叠加 /resetbase 约 37s。
+# 给足超时,否则会被 subprocess.TimeoutExpired 打断,留下半成品状态。
+_COMMAND_TIMEOUTS = {
+    "dism_component_cleanup": 1800,
+    "dism_resetbase": 1800,
+    "cleanmgr_sagerun": 300,
+    "hibernation_disable": 300,
+    "vss_shadow_cleanup": 300,
+}
+
+
+def _register_cleanmgr_categories() -> None:
+    """注册 cleanmgr /sagerun 要清理的卷影类别。
+
+    不注册的话 sagerun 只会按默认集合跑,清不到 Windows 升级残留等项。
+    """
+    base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches"
+    cats = [
+        "Windows Error Reporting", "Windows Upgrade Log Files",
+        "System Error Memory Dump Files", "System Error Minidump Files",
+        "Thumbnail Cache", "Delivery Optimization Files",
+        "Temporary Internet Files", "Temporary Files",
+        "Windows Defender Antivirus Scan Cache",
+        "Windows Defender Antivirus Definition Files",
+        "Update Cleanup", "Device Driver Packages", "Internet Cache Files",
+    ]
+    for c in cats:
+        try:
+            import winreg
+            key = winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER, f"{base}\\{c}", 0, winreg.KEY_WRITE,
+            )
+            winreg.CloseKey(key)
+        except Exception as e:
+            _logger.debug("注册 cleanmgr 类别失败 %s: %s", c, e)
 
 
 def _run_command_target(target: dict) -> dict:
@@ -2045,6 +2442,7 @@ def _run_command_target(target: dict) -> dict:
     改为 AllowedCommand 枚举白名单 + 显式 ID 注册表:
       - hibernation_disable -> [powercfg, /h, off]
       - vss_shadow_cleanup   -> [vssadmin, delete, shadows, /for=C:, /oldest, /quiet]
+      - dism_component_cleanup / dism_resetbase / cleanmgr_sagerun
     调用方必须通过 build_allowed_command(id) 拿到命令,任意拼接的 list 会被拒绝。
     """
     tid = target.get("id", "")
@@ -2052,9 +2450,12 @@ def _run_command_target(target: dict) -> dict:
     if cmd is None:
         _logger.error("command target 未授权 id=%s", tid)
         return {"removed": 0, "freed": 0, "errors": 1, "skipped": 0}
+    if tid == "cleanmgr_sagerun":
+        _register_cleanmgr_categories()
+    timeout = _COMMAND_TIMEOUTS.get(tid, 300)
     try:
         r = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=300,
+            cmd, capture_output=True, text=True, timeout=timeout,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if r.returncode != 0:
@@ -2112,6 +2513,24 @@ class Scanner:
                 self.log(f"  跳过 {target.get('name', '?')}: {e}")
                 return {"size": 0, "files": 0, "paths": [],
                         "exists": False, "kind": "wild_temp"}
+        if kind == "app_cache":
+            try:
+                r = _scan_app_cache(target, cancel=self._cancel)
+                self.log(f"  -> 自动发现 {r.get('files', 0)} 个缓存目录")
+                return r
+            except Exception as e:
+                self.log(f"  跳过 {target.get('name', '?')}: {e}")
+                return {"size": 0, "files": 0, "paths": [],
+                        "exists": False, "kind": "app_cache"}
+        if kind == "keep_newest":
+            try:
+                r = _scan_keep_newest(target, cancel=self._cancel)
+                self.log(f"  -> 发现 {r.get('files', 0)} 个旧版本目录")
+                return r
+            except Exception as e:
+                self.log(f"  跳过 {target.get('name', '?')}: {e}")
+                return {"size": 0, "files": 0, "paths": [],
+                        "exists": False, "kind": "keep_newest"}
         # 默认 files 类型
         r = {"size": 0, "files": 0, "paths": [], "exists": False, "kind": "files"}
         expanded = []
@@ -2250,17 +2669,89 @@ class Cleaner:
         return removed, freed, skipped
 
     def clean_target(self, target: dict) -> dict:
-        """调度入口:按 kind 分派到 clean_files / clean_wild_temp / clean_command。
+        """调度入口:按 kind 分派到各 clean_* 子方法。
 
-        质量改进:把巨型 switch 拆成三个独立子方法,各自只关心自己的 kind,
-        后续要加新 kind(如 uninstaller / registry)只需新增子方法,不污染主线。
+        质量改进:把巨型 switch 拆成独立子方法,各自只关心自己的 kind,
+        后续要加新 kind 只需新增子方法,不污染主线。
         """
         kind = target.get("kind", "files")
         if kind == Kind.COMMAND:
             return self.clean_command(target)
         if kind == Kind.WILD_TEMP:
             return self.clean_wild_temp(target)
+        if kind == Kind.APP_CACHE:
+            return self.clean_app_cache(target)
+        if kind == Kind.KEEP_NEWEST:
+            return self.clean_keep_newest(target)
         return self.clean_files(target)
+
+    def clean_paths(self, paths: list) -> dict:
+        """把一批已定位的路径删掉(新 kind 复用)。返回统计 dict。"""
+        result = {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
+        for p in paths:
+            if self._cancel.is_set():
+                break
+            ep = Path(p)
+            if not ep.exists():
+                continue
+            # 目标级保护:整项跳过(而不是只做文件级过滤)
+            if is_protected_path(str(ep)):
+                result["skipped"] += 1
+                self.log(f"  跳过(受保护): {ep}")
+                continue
+            try:
+                if ep.is_file():
+                    size = ep.stat().st_size
+                    if safe_remove_file(ep):
+                        result["removed"] += 1
+                        result["freed"] += size
+                    else:
+                        result["errors"] += 1
+                else:
+                    if self.whitelist:
+                        removed, freed, skipped = self._safe_remove_dir_with_whitelist(ep)
+                    else:
+                        removed, freed = safe_remove_dir(ep, onerror=self._collect_remove_error)
+                        skipped = 0
+                    result["removed"] += removed
+                    result["freed"] += freed
+                    result["skipped"] += skipped
+                    if getattr(self, "_last_remove_errors", 0):
+                        result["errors"] += self._last_remove_errors
+                        self._last_remove_errors = 0
+            except Exception as e:
+                result["errors"] += 1
+                self.log(f"  错误: {ep} -> {e}")
+                _logger.warning("clean_paths 单项异常 path=%s: %s", ep, e)
+        return result
+
+    def clean_app_cache(self, target: dict) -> dict:
+        """app_cache 类型:自动发现缓存目录 → 逐个删除。"""
+        self.log(f"  正在自动发现应用缓存: {target.get('name', '')}")
+        try:
+            scan = _scan_app_cache(target, cancel=self._cancel)
+        except Exception as e:
+            self.log(f"  扫描失败: {e}")
+            return {"removed": 0, "freed": 0, "errors": 1, "skipped": 0}
+        paths = scan.get("paths") or []
+        if not paths:
+            return {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
+        self.log(f"  发现 {len(paths)} 个缓存目录,开始清理")
+        return self.clean_paths(paths)
+
+    def clean_keep_newest(self, target: dict) -> dict:
+        """keep_newest 类型:找出每组的旧版本目录 → 删除(保留最新)。"""
+        self.log(f"  正在查找旧版本残留: {target.get('name', '')}")
+        try:
+            scan = _scan_keep_newest(target, cancel=self._cancel)
+        except Exception as e:
+            self.log(f"  扫描失败: {e}")
+            return {"removed": 0, "freed": 0, "errors": 1, "skipped": 0}
+        paths = scan.get("paths") or []
+        if not paths:
+            return {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
+        self.log(f"  发现 {len(paths)} 个旧版本目录,开始清理")
+        return self.clean_paths(paths)
 
     def clean_files(self, target: dict) -> dict:
         """files 类型:按 paths 通配展开 → 单文件/目录走对应删除路径。"""
@@ -2277,6 +2768,12 @@ class Cleaner:
         for p in expanded:
             ep = expand_path(p)
             if not ep.exists():
+                continue
+            # 目标级保护:整项跳过。
+            # 精确豁免(DELETE_ALLOWLIST)优先,保证受保护目录下的已核对垃圾仍能删。
+            if is_protected_path(str(ep)):
+                result["skipped"] += 1
+                self.log(f"  跳过(受保护): {ep}")
                 continue
             # 单文件白名单检查
             if ep.is_file() and is_whitelisted(str(ep), self.whitelist or {}):
@@ -3295,7 +3792,7 @@ class CleanerTab:
 
         var = self.check_vars.get(target["id"])
         if var is None:
-            var = tk.IntVar(value=1 if target["level"] == "safe" else 0)
+            var = tk.IntVar(value=1 if target["level"] in (Level.SAFE, Level.LOCAL) else 0)
             self.check_vars[target["id"]] = var
         chk = tk.Checkbutton(
             row, variable=var,
@@ -3347,11 +3844,11 @@ class CleanerTab:
                  ).pack(side=tk.LEFT)
 
     def _refresh_list(self):
-        """三档分组渲染:safe / caution / advanced,advanced 默认折叠。"""
+        """四档分组渲染:safe / local / caution / advanced,advanced 默认折叠。"""
         for w in self.list_inner.winfo_children():
             w.destroy()
         # 按 level 分桶
-        buckets = {"safe": [], "caution": [], "advanced": []}
+        buckets = {"safe": [], "local": [], "caution": [], "advanced": []}
         for t in CLEAN_TARGETS:
             buckets.setdefault(t.get("level", "safe"), []).append(t)
         # 计算每组已扫描大小
@@ -3370,6 +3867,15 @@ class CleanerTab:
         )
         for t in safe_items:
             self._render_target_row(self.list_inner, t, WC.TEXT, "")
+        # ====== 一-2、本机专属组(按这台电脑实测定制) ======
+        local_items = buckets["local"]
+        local_total = group_total(local_items)
+        self._render_section_header(
+            self.list_inner, f"本机专属(按本机实测定制 · {_mp.PROFILE_BUILT})", WC.BLUE,
+            len(local_items), local_total,
+        )
+        for t in local_items:
+            self._render_target_row(self.list_inner, t, WC.BLUE, "★ 本机")
         # ====== 二、谨慎组 ======
         caution_items = buckets["caution"]
         caution_total = group_total(caution_items)
@@ -3378,7 +3884,9 @@ class CleanerTab:
             len(caution_items), caution_total,
         )
         for t in caution_items:
-            self._render_target_row(self.list_inner, t, WC.ORANGE, "⚠ 谨慎")
+            # 本机档案来源的项额外打标(可能同时是「谨慎」和「本机」)
+            tag = "★ 本机 · ⚠ 谨慎" if t.get("source") == "machine" else "⚠ 谨慎"
+            self._render_target_row(self.list_inner, t, WC.ORANGE, tag)
         # ====== 三、高级组(折叠) ======
         advanced_items = buckets["advanced"]
         advanced_total = group_total(advanced_items)
@@ -3422,8 +3930,9 @@ class CleanerTab:
             v.set(1 - v.get())
 
     def _select_safe_only(self):
+        """仅安全 = 通用安全项 + 本机专属项(本机项都是实测过的可再生缓存)。"""
         for t in CLEAN_TARGETS:
-            self.check_vars[t["id"]].set(1 if t["level"] == "safe" else 0)
+            self.check_vars[t["id"]].set(1 if t["level"] in (Level.SAFE, Level.LOCAL) else 0)
 
     def _update_cleanable_summary(self):
         total = 0
@@ -3569,6 +4078,7 @@ class CleanerTab:
 
         # 按 level 分类
         selected_targets = [t for t in CLEAN_TARGETS if t["id"] in selected]
+        local = [t for t in selected_targets if t["level"] == Level.LOCAL]
         caution = [t for t in selected_targets if t["level"] == Level.CAUTION]
         advanced = [t for t in selected_targets if t["level"] == Level.ADVANCED]
 
@@ -3576,6 +4086,10 @@ class CleanerTab:
         total_freed = sum(self.scan_results.get(t["id"], {}).get("size", 0)
                           for t in selected_targets)
         msg = f"将清理 {len(selected)} 个项目,预计可释放 {human_size(total_freed)}。\n\n"
+        if local:
+            names = "、".join(t["name"] for t in local[:3])
+            more = f"等 {len(local)} 个" if len(local) > 3 else ""
+            msg += f"★ 包含本机专属项(按本机实测定制): {names}{more}\n"
         if caution:
             names = "、".join(t["name"] for t in caution[:3])
             more = f"等 {len(caution)} 个" if len(caution) > 3 else ""
@@ -4856,6 +5370,230 @@ def run_cli():
     # 'q' 或无效输入:静默退出,避免在无 stdin 时循环卡住
 
 
+# ====================== 无 GUI 脚本化模式 ======================
+# 2026-10-22 实战补充:当时的清理是「无头脚本」跑完的,GUI 用不上。
+# 所以补一个可脚本化的命令行模式,给定时任务 / agent / 批处理用。
+#
+#   python cleaner.py --profile                 打印本机档案
+#   python cleaner.py --scan                    只扫描,输出可清理清单
+#   python cleaner.py --scan --level local      只扫本机专属项
+#   python cleaner.py --clean --level local --yes   直接清理(免确认)
+#   python cleaner.py --clean --ids a,b,c       按 id 清理
+#   python cleaner.py --scan --json             机器可读输出
+#
+# 关键:无头模式**不强制管理员**。用户级缓存清理不需要提权,
+# 2026-10-22 那次 52 GB 的用户级清理就是在非管理员会话里跑完的。
+# 只有 advanced 档(WinSxS / 组件存储)才需要提权。
+
+def _headless_targets(ids_arg: str, level_arg: str) -> list:
+    """按 --ids / --level 选出要处理的 target 列表。"""
+    if ids_arg:
+        want = {x.strip() for x in ids_arg.split(",") if x.strip()}
+        return [t for t in CLEAN_TARGETS if t["id"] in want]
+    if level_arg and level_arg != "all":
+        lv = Level(level_arg) if level_arg in {x.value for x in Level} else None
+        if lv is None:
+            raise ValueError(f"未知档位: {level_arg}")
+        return [t for t in CLEAN_TARGETS if t["level"] == lv]
+    return list(CLEAN_TARGETS)
+
+
+def _print_profile(as_json: bool = False) -> None:
+    """打印本机档案信息。"""
+    info = _mp.detect_machine()
+    if as_json:
+        print(json.dumps({
+            "machine": info,
+            "profile_version": _mp.PROFILE_VERSION,
+            "built": _mp.PROFILE_BUILT,
+            "note": _mp.PROFILE_NOTE,
+            "protect_prefixes": _mp.PROTECT_PREFIXES if hasattr(_mp, "PROTECT_PREFIXES") else [],
+            "allowlist": _mp.DELETE_ALLOWLIST if hasattr(_mp, "DELETE_ALLOWLIST") else [],
+            "machine_target_count": len(MACHINE_TARGET_IDS),
+            "is_admin": is_admin(),
+        }, ensure_ascii=False, indent=2))
+        return
+    print("=" * 64)
+    print(f"  {APP_NAME} v{APP_VERSION} —— 本机档案")
+    print("=" * 64)
+    print(f"  主机     : {info.get('hostname')}  用户: {info.get('username')}")
+    print(f"  档案版本 : {_mp.PROFILE_VERSION}  (构建于 {_mp.PROFILE_BUILT})")
+    print(f"  管理员   : {'是' if is_admin() else '否(仅用户级清理可用)'}")
+    print(f"  档案匹配 : {'✓ 是这台机器' if info.get('matched') else '✗ 可能不是这台机器'}")
+    print(f"  已识别应用: {', '.join(info.get('detected_apps') or []) or '(无)'}")
+    print(f"  本机专属清理项: {len(MACHINE_TARGET_IDS)} 个")
+    print(f"\n  说明: {_mp.PROFILE_NOTE}")
+    print(f"\n  保护路径前缀 ({len(_mp.protect_prefixes())} 条,一律不动):")
+    for p in (_mp.PROTECT_PREFIXES if hasattr(_mp, "PROTECT_PREFIXES") else [])[:20]:
+        print(f"    - {p}")
+    print(f"\n  精确豁免 ({len(_mp.allowlist_paths())} 条,位于受保护目录下但允许删除):")
+    for p in (_mp.DELETE_ALLOWLIST if hasattr(_mp, "DELETE_ALLOWLIST") else [])[:20]:
+        print(f"    + {p}")
+    print("=" * 64)
+
+
+def _headless_redirect_stdout():
+    """无头模式在 noconsole 打包版里的输出兜底。
+
+    打包后的 exe 是 console=False,此时 sys.stdout 是 None,
+    直接 print 会抛 AttributeError。这里把 stdout 重定向到
+    %APPDATA%\\GreenCleaner\\headless-<时间戳>.txt,让双击 exe 也能拿到报告。
+
+    返回 (恢复函数, 输出文件路径);非 frozen 场景返回 (None, None)。
+    """
+    if not getattr(sys, "frozen", False) or sys.stdout is not None:
+        return None, None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = _APP_DIR / f"headless-{stamp}.txt"
+    try:
+        _APP_DIR.mkdir(parents=True, exist_ok=True)
+        fh = open(out, "w", encoding="utf-8")
+    except Exception:
+        return None, None
+
+    def _restore():
+        try:
+            fh.close()
+        except Exception:
+            pass
+        sys.stdout = sys.__stdout__
+
+    sys.stdout = fh
+    return _restore, out
+
+
+def run_headless(argv: list) -> int:
+    """无头模式入口。返回退出码(0 成功)。"""
+    _restore, _out_file = _headless_redirect_stdout()
+    try:
+        return _run_headless_inner(argv, "--json" in argv)
+    finally:
+        if _restore:
+            _restore()
+            if TK_AVAILABLE and "--json" not in argv:
+                try:
+                    import tkinter as tk
+                    from tkinter import messagebox
+                    root = tk.Tk()
+                    root.withdraw()
+                    messagebox.showinfo(
+                        "绿色垃圾文件清理器",
+                        f"无头模式已完成。\n报告已保存到:\n{_out_file}",
+                    )
+                    root.destroy()
+                except Exception:
+                    pass
+
+
+def _run_headless_inner(argv: list, as_json: bool) -> int:
+    def arg(name, default=None):
+        if name in argv:
+            i = argv.index(name)
+            if i + 1 < len(argv):
+                return argv[i + 1]
+        return default
+
+    if "--profile" in argv:
+        _print_profile(as_json)
+        return 0
+
+    want_clean = "--clean" in argv
+    want_scan = "--scan" in argv or want_clean
+    if not want_scan:
+        _print_profile(False)
+        print("\n用法: cleaner.py [--profile] [--scan] [--clean] "
+              "[--level safe|local|caution|advanced|all] [--ids a,b] [--json] [--yes]")
+        return 0
+
+    try:
+        targets = _headless_targets(arg("--ids", ""), arg("--level", "all"))
+    except ValueError as e:
+        print(f"错误: {e}")
+        return 2
+    if not targets:
+        print("没有匹配到任何清理项")
+        return 2
+
+    # 非管理员时跳过需要提权的 advanced 项,并明确告知
+    admin = is_admin()
+    skipped_admin = []
+    if not admin:
+        need_admin = [t for t in targets if t["level"] == Level.ADVANCED]
+        if need_admin:
+            skipped_admin = [t["id"] for t in need_admin]
+            targets = [t for t in targets if t["level"] != Level.ADVANCED]
+            if not as_json:
+                print(f"⚠ 当前非管理员,已跳过 {len(skipped_admin)} 个高级项: "
+                      f"{', '.join(skipped_admin)}")
+                print("  (用管理员身份运行可执行系统级清理)")
+
+    def _log(*a, **kw):
+        if not as_json:
+            print(*a, **kw)
+
+    sc = Scanner(log_callback=_log)
+    sc.scan_all([t["id"] for t in targets])
+
+    total = sum(r.get("size", 0) for r in sc.results.values())
+    if as_json:
+        payload = {
+            "disk": get_disk_usage("C"),
+            "total_cleanable": total,
+            "skipped_admin_only": skipped_admin,
+            "results": {
+                tid: {
+                    "name": next((t["name"] for t in targets if t["id"] == tid), tid),
+                    "level": next((t["level"].value for t in targets if t["id"] == tid), ""),
+                    "source": next((t.get("source", "builtin") for t in targets
+                                    if t["id"] == tid), "builtin"),
+                    "size": r.get("size", 0),
+                    "files": r.get("files", 0),
+                    "exists": r.get("exists", False),
+                }
+                for tid, r in sc.results.items()
+            },
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if not want_clean:
+            return 0
+    else:
+        print("\n" + "=" * 64)
+        print(f"  可清理合计: {human_size(total)}")
+        print("=" * 64)
+        for tid, r in sorted(sc.results.items(), key=lambda kv: -kv[1].get("size", 0)):
+            if r.get("size", 0) <= 0:
+                continue
+            t = next((x for x in targets if x["id"] == tid), None)
+            name = t["name"] if t else tid
+            lv = t["level"].value if t else ""
+            mark = "★" if (t and t.get("source") == "machine") else " "
+            print(f"  {mark} {name:<28} {human_size(r['size']):>10}  [{lv}]")
+        print("=" * 64)
+
+    if not want_clean:
+        return 0
+
+    if "--yes" not in argv:
+        ans = _safe_input("\n确认清理? (y/N) > ", "n").strip().lower()
+        if ans != "y":
+            print("已取消")
+            return 0
+
+    before = get_disk_usage("C")["free"]
+    cl = Cleaner(log_callback=_log)
+    stats = cl.clean_all([t["id"] for t in targets])
+    after = get_disk_usage("C")["free"]
+    if as_json:
+        print(json.dumps({"clean": stats, "free_before": before,
+                          "free_after": after}, ensure_ascii=False, indent=2))
+    else:
+        print(f"\n完成:释放 {human_size(stats.get('freed', 0))},"
+              f"C 盘可用 {human_size(before)} → {human_size(after)}")
+        if stats.get("errors"):
+            print(f"⚠ 有 {stats['errors']} 处失败(通常是文件被占用,关闭对应程序后重跑即可)")
+    return 0
+
+
 def _has_stdin() -> bool:
     """检测 stdin 是否可用(非 None 且可读)。
 
@@ -4893,6 +5631,17 @@ def main():
     # 入口最优先:Win10/11 高 DPI 适配(tkinter 不显式设置会糊甚至崩溃)
     if not set_dpi_awareness():
         _logger.warning("DPI awareness 设置失败,继续")
+
+    # 无 GUI 脚本化模式:优先于管理员检查。
+    # 用户级缓存清理不需要提权(2026-10-22 的 52 GB 用户级清理就是这么跑的),
+    # 只有 advanced 档(WinSxS / 组件存储)才需要提权。
+    _HEADLESS_FLAGS = ("--profile", "--scan", "--clean", "--headless")
+    if any(f in sys.argv for f in _HEADLESS_FLAGS):
+        try:
+            rc = run_headless([a for a in sys.argv[1:] if not a.startswith("--cli")])
+        except KeyboardInterrupt:
+            rc = 130
+        sys.exit(rc)
 
     if not is_admin():
         print("=" * 60)

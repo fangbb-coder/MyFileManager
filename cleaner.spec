@@ -21,6 +21,8 @@
 #                dataclasses, enum
 #   2026-09-07  v3.3.2 修复: 加 collect_data_files('tkinter') 自动收集 init.tcl/tk.tcl,
 #                excludes=['tests','unittest','pytest'] 防止测试代码污染 exe 名空间
+#   2026-10-22  v4.0.0 本机档案: 加 machine_profile 隐藏导入(本机保护名单/专属清理项),
+#                否则 exe 会退化成通用模式、丢掉全部本机规则
 # =============================================================================
 
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files
@@ -58,6 +60,8 @@ hiddenimports = [
     'pathlib',
     'datetime',
     'concurrent.futures',
+    # ---- v4.0.0 本机档案 ----
+    'machine_profile',            # 本机保护名单 / 本机专属清理项 / 缓存发现规则
 ]
 
 a = Analysis(

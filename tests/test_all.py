@@ -403,8 +403,11 @@ def test_analyzer_dirs(tmp):
 # ===================== 清理项配置 =====================
 
 def test_clean_targets_three_levels(r):
-    """验证清理项分 3 档,且覆盖足够多。"""
-    levels = {"safe": 0, "caution": 0, "advanced": 0}
+    """验证清理项分 4 档(含本机专属档),且覆盖足够多。
+
+    v4.0.0 起新增第 4 档 `local` —— 按本机实测定制的专属清理项。
+    """
+    levels = {"safe": 0, "caution": 0, "advanced": 0, "local": 0}
     for t in CLEAN_TARGETS:
         lv = t.get("level")
         assert lv in levels, f"未识别的 level: {lv} (id={t.get('id')})"
@@ -418,16 +421,22 @@ def test_clean_targets_three_levels(r):
             assert "roots" in t and "patterns" in t, f"wild_temp 类型缺 roots/patterns: {t.get('id')}"
         elif kind == "command":
             assert "command_id" in t and t["command_id"], f"command 类型缺 command_id: {t.get('id')}"
+        elif kind == "app_cache":
+            assert "scan_roots" in t and t["scan_roots"], f"app_cache 类型缺 scan_roots: {t.get('id')}"
+        elif kind == "keep_newest":
+            assert "scan_roots" in t and t["scan_roots"], f"keep_newest 类型缺 scan_roots: {t.get('id')}"
+            assert "keep_pattern" in t and t["keep_pattern"], f"keep_newest 类型缺 keep_pattern: {t.get('id')}"
         else:
             assert False, f"未知 kind: {kind}"
-    # 至少 35 项,且三档都要有
+    # 至少 35 项,且四档都要有
     total = sum(levels.values())
     assert total >= 35, f"清理项应 ≥ 35,实际 {total}:{levels}"
     assert levels["safe"] >= 15, f"safe 太少:{levels}"
     assert levels["caution"] >= 10, f"caution 太少:{levels}"
     assert levels["advanced"] >= 5, f"advanced 太少:{levels}"
+    assert levels["local"] >= 5, f"local 太少:{levels}"
     print(f"  PASS  清理项 {total} 项 分级 safe={levels['safe']} "
-          f"caution={levels['caution']} advanced={levels['advanced']}")
+          f"caution={levels['caution']} advanced={levels['advanced']} local={levels['local']}")
 
 
 def test_clean_targets_new_items(r):
@@ -464,7 +473,8 @@ def test_clean_targets_new_items(r):
 
 def test_version(r):
     assert APP_NAME == "绿色垃圾文件清理器"
-    assert APP_VERSION.startswith("3.")
+    assert APP_VERSION.startswith("4."), \
+        f"v4.0.0 起加入本机档案,版本号应为 4.x,实际 {APP_VERSION}"
     print(f"  PASS  {APP_NAME} v{APP_VERSION}")
 
 
