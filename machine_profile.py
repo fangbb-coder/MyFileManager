@@ -121,6 +121,13 @@ PROTECT_PREFIXES = [
     r"%ROAMING%\Fagent",
     r"%ROAMING%\clash_win",
     r"%USERPROFILE%\go\bin",                # 编译好的 go 工具
+
+    # —— WinGet 便携版程序本体(2026-10-29 补)——
+    # 这里**不是下载缓存**,而是 winget 便携包的解压安装目录。
+    # 2026-10-22 那次清理把它当缓存删掉,ffmpeg/ffprobe 随之消失,
+    # 而 `winget list` 仍显示 FFmpeg 已安装 —— 软件处于「装着但没有本体」的坏状态。
+    # 现在整体保护;要清理 winget 缓存只清 StateCache / LocalCache。
+    r"%LOCALAPPDATA%\Microsoft\WinGet\Packages",
 ]
 
 # ====================== 精确豁免(优先级高于上面的保护) ======================
@@ -389,13 +396,10 @@ MACHINE_TARGETS = [
         "level": "local",
         "desc": "bun 的包安装缓存(约 0.9 GB)",
     },
-    {
-        "id": "machine_winget_packages",
-        "name": "WinGet 下载的安装包",
-        "paths": [r"%LOCALAPPDATA%\Microsoft\WinGet\Packages"],
-        "level": "local",
-        "desc": "winget 下载的安装包(约 1.6 GB),已安装的软件不受影响",
-    },
+    # 2026-10-29:「WinGet 下载的安装包」这条已撤下。
+    # 原描述「已安装的软件不受影响」是错的 —— %LOCALAPPDATA%\Microsoft\WinGet\Packages
+    # 是便携包(ffmpeg 等)的**解压安装目录**,删掉 = 卸掉程序本体。
+    # 现已整体加入 PROTECT_PREFIXES;要清 winget 缓存只清 StateCache / LocalCache。
     {
         "id": "machine_runtime_cache",
         "name": "运行时下载缓存 (codex / puppeteer)",
