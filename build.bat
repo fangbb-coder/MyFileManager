@@ -77,6 +77,11 @@ REM ----------------------------------------------------------------------------
 copy /y "%SCRIPT_DIR%cleaner.py"      "%TMPBUILD%\"      >nul
 copy /y "%SCRIPT_DIR%cleaner.spec"    "%TMPBUILD%\"      >nul
 copy /y "%SCRIPT_DIR%app.ico"         "%TMPBUILD%\"      >nul
+copy /y "%SCRIPT_DIR%machine_profile.py" "%TMPBUILD%\"  >nul
+REM ui/ 为新版界面包,cleaner.spec 通过 collect_submodules('ui') 收集
+if exist "%SCRIPT_DIR%ui" (
+    xcopy /e /i /y /q "%SCRIPT_DIR%ui" "%TMPBUILD%\ui" >nul
+)
 if errorlevel 1 (
     echo [FAIL] copy source files to tmp.
     pause

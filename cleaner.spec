@@ -62,11 +62,13 @@ hiddenimports = [
     'concurrent.futures',
     # ---- v4.0.0 本机档案 ----
     'machine_profile',            # 本机保护名单 / 本机专属清理项 / 缓存发现规则
+    # ---- 新版 UI 包(ui.app 在 main() 内动态导入,静态分析不到) ----
+    *collect_submodules('ui'),
 ]
 
 a = Analysis(
     ['cleaner.py'],
-    pathex=[],
+    pathex=[SPECPATH],
     binaries=[],
     datas=collect_data_files('tkinter'),  # 自动收集 init.tcl / tk.tcl / tcl8 / tk8(v3.3.2 修复 Tcl_InitError)
     hiddenimports=hiddenimports,

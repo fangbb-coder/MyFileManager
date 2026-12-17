@@ -348,59 +348,65 @@ def build_allowed_command(command_id: str):
 # ====================== 微信风格配色 ======================
 
 class _LightTheme:
-    """浅色(微信)主题"""
-    BG = "#F7F7F7"
-    CARD = "#FFFFFF"
-    CARD_ALT = "#FAFAFA"
-    GREEN = "#07C160"
-    GREEN_DARK = "#06AE56"
-    GREEN_LIGHT = "#E8F5E9"
-    BLUE = "#10AEFF"
-    RED = "#FA5151"
-    RED_DARK = "#E54B4B"
-    ORANGE = "#FA9D3B"
-    TEXT = "#191919"
-    TEXT2 = "#888888"
-    TEXT3 = "#B2B2B2"
-    BORDER = "#E5E5E5"
-    BORDER_LIGHT = "#EFEFEF"
-    TAB_BG = "#EDEDED"
-    SEL_BG = "#E8F5E9"
-    LOG_BG = "#FAFAFA"
-    LOG_FG = "#191919"
+    """浅色主题:Clean Professional(见 DESIGN.md)。
+
+    注意:GREEN 是历史命名,语义上就是主色 Primary(专业蓝)。
+    代码中有大量 WC.GREEN 引用,保留名称以避免大规模改动带来的风险。
+    """
+    BG = "#F5F7FA"            # 应用背景
+    CARD = "#FFFFFF"          # 表面
+    CARD_ALT = "#FAFBFC"      # 次表面 / 斑马纹
+    GREEN = "#2563EB"         # 主色(Primary)
+    GREEN_DARK = "#1D4ED8"    # 主色悬停
+    GREEN_LIGHT = "#EFF4FF"   # 主色浅底 / 选中
+    BLUE = "#2563EB"
+    RED = "#DC2626"           # 危险
+    RED_DARK = "#B91C1C"
+    ORANGE = "#D97706"        # 警告
+    SUCCESS = "#16A34A"       # 成功
+    TEXT = "#1F2937"
+    TEXT2 = "#667085"
+    TEXT3 = "#98A2B3"
+    BORDER = "#E5E7EB"
+    BORDER_LIGHT = "#EEF1F5"
+    TAB_BG = "#F2F4F7"
+    SEL_BG = "#EFF4FF"
+    LOG_BG = "#FFFFFF"
+    LOG_FG = "#1F2937"
     ENTRY_BG = "#FFFFFF"
-    TREE_HEAD = "#EDEDED"
+    TREE_HEAD = "#F9FAFB"
     TREE_ODD = "#FFFFFF"
-    TREE_EVEN = "#FAFAFA"
-    PROGRESS_TROUGH = "#EFEFEF"
+    TREE_EVEN = "#FAFBFC"
+    PROGRESS_TROUGH = "#EEF1F5"
 
 
 class _DarkTheme:
-    """暗色主题(深灰底 + 微信绿保留)"""
-    BG = "#1E1E2E"            # 深灰主背景
-    CARD = "#2A2A3E"          # 卡片深紫灰
-    CARD_ALT = "#313145"      # 浅一档
-    GREEN = "#07C160"         # 保留微信绿
-    GREEN_DARK = "#06AE56"
-    GREEN_LIGHT = "#2D4A35"   # 暗背景下的浅绿
-    BLUE = "#10AEFF"
-    RED = "#FA5151"
-    RED_DARK = "#E54B4B"
-    ORANGE = "#FA9D3B"
-    TEXT = "#E4E4F4"          # 主文字浅色
-    TEXT2 = "#A0A0B8"
-    TEXT3 = "#6C7086"
-    BORDER = "#3A3A52"
-    BORDER_LIGHT = "#2A2A3E"
-    TAB_BG = "#252538"
-    SEL_BG = "#2D4A35"
-    LOG_BG = "#181825"        # 日志更深一点
-    LOG_FG = "#CDD6F4"
-    ENTRY_BG = "#2A2A3E"
-    TREE_HEAD = "#313145"
-    TREE_ODD = "#2A2A3E"
-    TREE_EVEN = "#313145"
-    PROGRESS_TROUGH = "#3A3A52"
+    """深色主题:同一主色体系,降低整体明度。"""
+    BG = "#111827"
+    CARD = "#1E293B"
+    CARD_ALT = "#243247"
+    GREEN = "#3B82F6"
+    GREEN_DARK = "#2563EB"
+    GREEN_LIGHT = "#1E3A5F"
+    BLUE = "#3B82F6"
+    RED = "#EF4444"
+    RED_DARK = "#DC2626"
+    ORANGE = "#F59E0B"
+    SUCCESS = "#22C55E"
+    TEXT = "#E5E7EB"
+    TEXT2 = "#9CA3AF"
+    TEXT3 = "#6B7280"
+    BORDER = "#334155"
+    BORDER_LIGHT = "#2A3547"
+    TAB_BG = "#243247"
+    SEL_BG = "#1E3A5F"
+    LOG_BG = "#0F172A"
+    LOG_FG = "#CBD5E1"
+    ENTRY_BG = "#1E293B"
+    TREE_HEAD = "#243247"
+    TREE_ODD = "#1E293B"
+    TREE_EVEN = "#243247"
+    PROGRESS_TROUGH = "#334155"
 
 
 # 保持 WC 这个名字向后兼容(初始 = 浅色)
@@ -415,6 +421,7 @@ class WC:
     RED = _LightTheme.RED
     RED_DARK = _LightTheme.RED_DARK
     ORANGE = _LightTheme.ORANGE
+    SUCCESS = _LightTheme.SUCCESS
     TEXT = _LightTheme.TEXT
     TEXT2 = _LightTheme.TEXT2
     TEXT3 = _LightTheme.TEXT3
@@ -422,6 +429,13 @@ class WC:
     BORDER_LIGHT = _LightTheme.BORDER_LIGHT
     TAB_BG = _LightTheme.TAB_BG
     SEL_BG = _LightTheme.SEL_BG
+    LOG_BG = _LightTheme.LOG_BG
+    LOG_FG = _LightTheme.LOG_FG
+    ENTRY_BG = _LightTheme.ENTRY_BG
+    TREE_HEAD = _LightTheme.TREE_HEAD
+    TREE_ODD = _LightTheme.TREE_ODD
+    TREE_EVEN = _LightTheme.TREE_EVEN
+    PROGRESS_TROUGH = _LightTheme.PROGRESS_TROUGH
 
 
 # 当前主题(全局,可被 ThemeManager 切换)
@@ -887,12 +901,14 @@ _CLEAN_TARGET_SPECS = [
         "id": "winget_cache",
         "name": "winget 缓存",
         "paths": [
-            r"%LOCALAPPDATA%\Microsoft\WinGet\Packages",
+            # 注意:不要把 %LOCALAPPDATA%\Microsoft\WinGet\Packages 放进来。
+            # 那是便携包(ffmpeg 等)的**解压安装目录**,不是下载缓存 ——
+            # 删掉等于把程序本体删了,而 `winget list` 仍显示已安装(2026-10-29 实测踩坑)。
             r"%LOCALAPPDATA%\Microsoft\WinGet\StateCache",
             r"%LOCALAPPDATA%\Packages\Microsoft.Winget.Source_*\LocalCache",
         ],
         "level": "safe",
-        "desc": "winget 包下载缓存(可能影响离线安装,谨慎清理)",
+        "desc": "winget 索引/源本地缓存(不含已安装程序本体)",
     },
 
     # ====== 二、谨慎项(默认不勾) ======
@@ -5062,7 +5078,7 @@ class MainWindow:
         levels.pack(side=tk.LEFT, padx=(20, 0))
         for label, lv, color in [
             ("信息", "info", WC.TEXT2),
-            ("成功", "ok", WC.GREEN),
+            ("成功", "ok", WC.SUCCESS),
             ("警告", "warn", WC.ORANGE),
             ("错误", "err", WC.RED),
         ]:
@@ -5655,6 +5671,16 @@ def main():
             return
 
     if TK_AVAILABLE and "--cli" not in sys.argv:
+        # 新版 UI 骨架(侧边栏 + 页面栈),业务逻辑仍由本模块提供。
+        # 传入当前模块对象,避免 ui 反向 import 导致重复加载。
+        try:
+            from ui.app import MainWindow as NewMainWindow
+            NewMainWindow(core=sys.modules[__name__]).run()
+            return
+        except Exception as e:
+            import traceback as _tb
+            _logger.error("新版 UI 启动失败,回退旧界面:\n%s", _tb.format_exc())
+            print(f"新版 UI 启动失败: {e},回退旧界面")
         try:
             MainWindow().run()
             return

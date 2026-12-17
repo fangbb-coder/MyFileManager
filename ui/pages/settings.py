@@ -1,0 +1,98 @@
+"""设置页：主题、权限、保护规则与配置位置。"""
+
+import os
+import tkinter as tk
+from pathlib import Path
+
+from ui.components.buttons import make_button
+from ui.components.cards import Card, SectionTitle
+from ui.theme import tokens
+
+
+class SettingsPage(tk.Frame):
+    def __init__(self, parent, core, on_theme_change):
+        WC = core.WC
+        super().__init__(parent, bg=WC.BG)
+        self.core = core
+        self.on_theme_change = on_theme_change
+
+        SectionTitle(self, core, "外观").pack(fill=tk.X)
+        card = Card(self, core)
+        card.pack(fill=tk.X, pady=(tokens.SM, tokens.LG))
+
+        row = tk.Frame(card.body, bg=WC.CARD)
+        row.pack(fill=tk.X)
+        tk.Label(row, text="主题", font=tokens.FONT_BODY,
+                 bg=WC.CARD, fg=WC.TEXT, width=12, anchor="w").pack(side=tk.LEFT)
+        self.theme_lbl = tk.Label(
+            row, text="浅色", font=tokens.FONT_SMALL,
+            bg=WC.CARD, fg=WC.TEXT2, anchor="w",
+        )
+        self.theme_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        make_button(row, core, "切换", self._switch_theme,
+                    kind="secondary", padx=tokens.MD, pady=4).pack(side=tk.RIGHT)
+        self._sync_theme_label()
+
+        SectionTitle(self, core, "运行状态").pack(fill=tk.X)
+        info_card = Card(self, core)
+        info_card.pack(fill=tk.X, pady=(tokens.SM, tokens.LG))
+
+        admin = core.is_admin()
+        self._info_row(
+            info_card.body, "权限",
+            "管理员（可清理系统级目录）" if admin else "普通权限（仅用户级清理）",
+            WC.SUCCESS if admin else WC.ORANGE,
+        )
+        self._info_row(info_card.body, "版本", f"{core.APP_NAME} v{core.APP_VERSION}", WC.TEXT)
+
+        SectionTitle(self, core, "安全与保护").pack(fill=tk.X)
+        safe_card = Card(self, core)
+        safe_card.pack(fill=tk.X, pady=(tokens.SM, tokens.LG))
+
+        prefix_count = len(getattr(core._mp, "PROTECT_PREFIXES", []) or [])
+        allow_count = len(getattr(core._mp, "DELETE_ALLOWLIST", []) or [])
+        machine_count = len(getattr(core, "MACHINE_TARGET_IDS", []) or [])
+
+        self._info_row(safe_card.body, "保护路径", f"{prefix_count} 条前缀", WC.TEXT)
+        self._info_row(safe_card.body, "精确豁免", f"{allow_count} 条", WC.TEXT)
+        self._info_row(safe_card.body, "本机专属清理项", f"{machine_count} 个", WC.TEXT)
+        self._info_row(safe_card.body, "删除方式", "优先移入回收站（可恢复）", WC.TEXT)
+
+        SectionTitle(self, core, "配置与日志").pack(fill=tk.X)
+        path_card = Card(self, core)
+        path_card.pack(fill=tk.X, pady=(tokens.SM, 0))
+
+        config_dir = Path(os.environ.get("APPDATA", str(Path.home()))) / "GreenCleaner"
+        path_row = tk.Frame(path_card.body, bg=WC.CARD)
+        path_row.pack(fill=tk.X)
+        tk.Label(path_row, text="目录", font=tokens.FONT_BODY,
+                 bg=WC.CARD, fg=WC.TEXT, width=12, anchor="w").pack(side=tk.LEFT)
+        tk.Label(path_row, text=str(config_dir), font=tokens.FONT_SMALL,
+                 bg=WC.CARD, fg=WC.TEXT2, anchor="w").pack(
+            side=tk.LEFT, fill=tk.X, expand=True)
+        make_button(path_row, core, "打开", lambda: self._open_dir(config_dir),
+                    kind="secondary", padx=tokens.MD, pady=4).pack(side=tk.RIGHT)
+
+    def _info_row(self, parent, label, value, color):
+        WC = self.core.WC
+        row = tk.Frame(parent, bg=WC.CARD)
+        row.pack(fill=tk.X, pady=2)
+        tk.Label(row, text=label, font=tokens.FONT_BODY, width=14,
+                 bg=WC.CARD, fg=WC.TEXT2, anchor="w").pack(side=tk.LEFT)
+        tk.Label(row, text=value, font=tokens.FONT_SMALL,
+                 bg=WC.CARD, fg=color, anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    def _sync_theme_label(self):
+        is_light = self.core.CURRENT_THEME is self.core._LightTheme
+        self.theme_lbl.config(text="浅色" if is_light else "深色")
+
+    def _switch_theme(self):
+        self.on_theme_change()
+        self._sync_theme_label()
+
+    def _open_dir(self, path):
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(path))
+        except Exception:
+            pass
