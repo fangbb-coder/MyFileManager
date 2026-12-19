@@ -1,21 +1,11 @@
 """概览页：真实磁盘容量、使用率与主扫描入口。"""
 
-import os
 import tkinter as tk
 from tkinter import ttk
 
 from ui.components.buttons import make_button
 from ui.components.cards import Card, HintLabel, MetricCard, SectionTitle
 from ui.theme import tokens
-
-
-def _drives():
-    """枚举当前存在的盘符。"""
-    found = []
-    for letter in "CDEFGHIJK":
-        if os.path.exists(f"{letter}:\\"):
-            found.append(letter)
-    return found or ["C"]
 
 
 class OverviewPage(tk.Frame):
@@ -61,19 +51,28 @@ class OverviewPage(tk.Frame):
 
         self.refresh()
 
+    def _drives(self):
+        """枚举可用盘符(复用引擎层实现,排除光驱与不存在的盘符)。"""
+        try:
+            found = self.core.list_drives()
+        except Exception:
+            found = []
+        return found or [self.core._SYSTEM_DRIVE]
+
     def refresh(self):
         WC = self.core.WC
         for child in self.rows_host.winfo_children():
             child.destroy()
 
-        system = self.core.get_disk_usage("C")
+        system_letter = self.core._SYSTEM_DRIVE
+        system = self.core.get_disk_usage(system_letter)
         total = system.get("total", 0)
         free = system.get("free", 0)
         used = system.get("used", 0)
         percent = system.get("percent", 0)
 
         if total:
-            self.card_free.set(self.core.human_size(free), "系统盘 C:", WC.SUCCESS)
+            self.card_free.set(self.core.human_size(free), f"系统盘 {system_letter}:", WC.SUCCESS)
             self.card_used.set(self.core.human_size(used), f"共 {self.core.human_size(total)}", WC.TEXT)
             color = WC.RED if percent >= 90 else (WC.ORANGE if percent >= 75 else WC.GREEN)
             self.card_percent.set(f"{percent:.1f}%", "已用比例", color)
@@ -88,7 +87,7 @@ class OverviewPage(tk.Frame):
                      bg=WC.CARD, fg=WC.TEXT3, anchor="w").pack(side=tk.LEFT)
         tk.Label(header, text="", bg=WC.CARD).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        for letter in _drives():
+        for letter in self._drives():
             info = self.core.get_disk_usage(letter)
             row = tk.Frame(self.rows_host, bg=WC.CARD)
             row.pack(fill=tk.X, padx=tokens.SM, pady=3)

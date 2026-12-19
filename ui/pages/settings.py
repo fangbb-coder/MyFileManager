@@ -69,7 +69,7 @@ class SettingsPage(tk.Frame):
 
         self._info_row(safe_card.body, "保护路径", f"{prefix_count} 条前缀", WC.TEXT)
         self._info_row(safe_card.body, "精确豁免", f"{allow_count} 条", WC.TEXT)
-        self._info_row(safe_card.body, "本机专属清理项", f"{machine_count} 个", WC.TEXT)
+        self._info_row(safe_card.body, "本机优化项", f"{machine_count} 个", WC.TEXT)
         self._info_row(safe_card.body, "删除方式", "优先移入回收站（可恢复）", WC.TEXT)
 
         # ---- 配置与日志 ----

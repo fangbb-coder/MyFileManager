@@ -88,3 +88,40 @@
 - 新增：`fm_utils.py`、`file_sync.py`、`ui/pages/folder_sync.py`、`ui/pages/find_same.py`
 - 修改：`cleaner.py`、`ui/app.py`、`ui/components/sidebar.py`、`ui/pages/settings.py`、`cleaner.spec`、`build.bat`、`打包.bat`、`运行.bat`、测试与文档
 - 验证：`tests/test_all.py` 71 项通过；`tests/test_functional.py` 98 项通过；八页界面冒烟（含同步、差异复制、相同文件比对及批量操作）通过。
+
+## 7. 设置页「关于本软件」（2026-12-19）
+
+- `ui/pages/settings.py` 底部新增「关于本软件」区块：邮箱 `fangbaof@126.com`、GitHub 仓库地址（蓝色可点击，`webbrowser.open` 打开）。
+
+## 8. 通用版改造：多磁盘清理 + 去「本机专用版」（2026-12-19）
+
+### 去掉「本机专用版」定位
+- README 标题从「文件管理大师 V1.0 · 本机专用版」改为「文件管理大师 V1.0」，定位改为通用工具。
+- 「本机专属」档位更名为「**本机优化**」（通用缓存规则，默认勾选），UI 分组标题、清理项标签、确认弹窗、设置页统计、CLI 输出同步改词。
+- 「本机档案」在文档中改称「规则档案」，说明其可整体关闭或替换；`machine_profile.py` 缺失时自动降级为通用模式（该能力此前已具备）。
+
+### 引擎层多磁盘支持
+| 改动 | 说明 |
+|---|---|
+| `cleaner._SYSTEM_DRIVE` | 系统盘常量（读 `SystemDrive` 环境变量） |
+| `cleaner.normalize_drive(drive)` | 盘符归一化：`d` / `D:` / `D:\` → `D` |
+| `cleaner.list_drives()` | 用 `GetDriveTypeW` 枚举可写盘，排除光驱与不存在的盘符 |
+| `cleaner.remap_drive_path(path, drive)` | 系统盘绝对路径 → 目标盘；`%TARGET_DRIVE%` 占位符替换；含 `%` 的用户级路径不重映射 |
+| `cleaner.expand_path(p, drive)` / `cleaner.expand_glob(p, drive)` | 展开时带上盘符重映射；`expand_glob` 统一三处通配符展开逻辑 |
+| `Scanner(drive=)` / `Cleaner(drive=)` | 扫描与删除共享同一目标盘，保证「看到的」和「删的」一致 |
+| `_scan_wild_temp` / `_scan_app_cache` / `_scan_keep_newest` | 新增 `drive` 参数，路径按目标盘解析 |
+| `_target_is_system_only(target)` | command 类型（组件存储 / 休眠 / 卷影 / cleanmgr）判定为仅系统盘生效 |
+| `empty_recycle_bin(drive)` / `get_recycle_bin_size(drive)` | 回收站操作限定到指定盘 |
+
+### 界面层
+- 垃圾清理页顶部新增「目标磁盘」下拉框（`wechat_optionmenu`），默认系统盘，切换后自动清空上次扫描结果并刷新磁盘信息。
+- 选非系统盘时：系统级命令项自动跳过并在日志中说明；回收站只清目标盘；确认弹窗显示目标磁盘。
+- 概览页盘符枚举改用 `core.list_drives()`（与引擎一致，排除光驱）。
+- `wechat_optionmenu` 增加 `_wc_refresh` 钩子，主题切换后下拉框配色正确。
+
+### 命令行
+- 新增 `--drive D`：指定目标磁盘（`D` / `D:` 均可），与 GUI 行为一致；`--json` 输出增加 `drive` 字段。
+
+### 测试
+- `tests/test_machine_profile.py` 新增 4 项：盘符归一化、系统盘路径重映射、用户级路径不重映射、非系统盘跳过系统级命令项；GUI 冒烟断言改为「本机优化」分组。
+- 验证：`tests/test_all.py` 71 项通过；`tests/test_functional.py` 98 项通过；`tests/test_machine_profile.py` 28 项通过；八页界面冒烟通过。

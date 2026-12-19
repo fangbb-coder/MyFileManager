@@ -335,7 +335,52 @@ def test_machine_target_ids_unique(tmp):
     assert len(ids) == len(set(ids)), "清理项 id 必须唯一"
 
 
-# ====================== 7. 无头 CLI ======================
+# ====================== 7. 多磁盘重映射 ======================
+
+def test_normalize_drive(tmp):
+    """盘符归一化:'d' / 'D:' / 'D:\\' 都应变成 'D'。"""
+    assert cleaner.normalize_drive("d") == "D"
+    assert cleaner.normalize_drive("D:") == "D"
+    assert cleaner.normalize_drive("D:\\") == "D"
+    assert cleaner.normalize_drive("") == cleaner._SYSTEM_DRIVE
+    assert cleaner.normalize_drive("??") == cleaner._SYSTEM_DRIVE
+
+
+def test_remap_drive_path(tmp):
+    """写死的系统盘绝对路径应重映射到目标盘。"""
+    assert cleaner.remap_drive_path(r"C:\Windows\Temp", "D") == r"D:\Windows\Temp"
+    assert cleaner.remap_drive_path(r"C:\Windows\Logs", "D") == r"D:\Windows\Logs"
+    assert cleaner.remap_drive_path(r"C:\$WINDOWS.~BT", "D") == r"D:\$WINDOWS.~BT"
+    # 系统盘选自身时保持不变
+    assert cleaner.remap_drive_path(r"C:\Windows\Temp", "C") == r"C:\Windows\Temp"
+    # %TARGET_DRIVE% 占位符
+    assert cleaner.remap_drive_path(r"%TARGET_DRIVE%\Temp", "D") == r"D:\Temp"
+
+
+def test_remap_skips_env_paths(tmp):
+    """用户级路径(含 % 变量)不参与重映射 —— 它们不在目标盘上。"""
+    for p in (r"%LOCALAPPDATA%\Temp", r"%TEMP%", r"%APPDATA%\npm-cache"):
+        assert cleaner.remap_drive_path(p, "D") == p, \
+            f"用户级路径不应被重映射: {p}"
+
+
+def test_command_target_skipped_on_other_drive(tmp):
+    """选非系统盘时,系统级命令项必须被跳过。"""
+    target = {
+        "id": "dism_resetbase", "name": "d", "desc": "", "level": "advanced",
+        "kind": "command", "command_id": "dism_resetbase",
+    }
+    scanner_other = cleaner.Scanner(drive="D")
+    r = scanner_other.scan_target(target)
+    assert not r.get("exists"), "非系统盘不应执行系统级命令项"
+    assert r.get("skipped_reason"), "应说明跳过原因"
+
+    scanner_sys = cleaner.Scanner(drive=cleaner._SYSTEM_DRIVE)
+    r2 = scanner_sys.scan_target(target)
+    assert r2.get("exists"), "系统盘应保留系统级命令项"
+
+
+# ====================== 8. 无头 CLI ======================
 
 def test_headless_targets_by_level(tmp):
     """--level 选档。"""
@@ -397,9 +442,9 @@ def test_headless_frozen_no_stdout(tmp):
 
 
 def test_gui_smoke(tmp):
-    """GUI 冒烟:实例化主窗口并立即销毁,确保新增的本机专属分组不炸。
+    """GUI 冒烟:实例化主窗口并立即销毁,确保新增的本机优化分组不炸。
 
-    重点验证 `_refresh_list` —— v4.0.0 在这里新增了第 4 档「本机专属」分组,
+    重点验证 `_refresh_list` —— v4.0.0 在这里新增了第 4 档「本机优化」分组,
     且机器专属项可能落在 caution 档(要同时打两种标签)。
     """
     if not cleaner.TK_AVAILABLE:
@@ -407,7 +452,7 @@ def test_gui_smoke(tmp):
     win = cleaner.MainWindow()
     try:
         win.tab_clean._refresh_list()
-        # 确认本机专属分组确实渲染出来了
+        # 确认本机优化分组确实渲染出来了
         labels = []
         for w in win.tab_clean.list_inner.winfo_children():
             try:
@@ -415,7 +460,7 @@ def test_gui_smoke(tmp):
             except Exception:
                 pass
         joined = " | ".join(str(x) for x in labels)
-        assert "本机专属" in joined, f"应渲染出「本机专属」分组,实际: {joined[:200]}"
+        assert "本机优化" in joined, f"应渲染出「本机优化」分组,实际: {joined[:200]}"
     finally:
         try:
             win.destroy()
@@ -460,6 +505,12 @@ def main():
     r.run("全部目标通过校验", test_all_targets_valid_still)
     r.run("本机项已入表且归 local 档", test_machine_targets_present)
     r.run("目标 id 唯一", test_machine_target_ids_unique)
+
+    r.section("多磁盘重映射")
+    r.run("盘符归一化", test_normalize_drive)
+    r.run("系统盘路径重映射到目标盘", test_remap_drive_path)
+    r.run("用户级路径不重映射", test_remap_skips_env_paths)
+    r.run("非系统盘跳过系统级命令项", test_command_target_skipped_on_other_drive)
 
     r.section("无头 CLI")
     r.run("--level 选档", test_headless_targets_by_level)

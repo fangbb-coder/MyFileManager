@@ -1563,8 +1563,88 @@ def set_dpi_awareness() -> bool:
     return False
 
 
-def expand_path(p: str) -> Path:
-    return Path(os.path.expandvars(os.path.expanduser(p)))
+# ====================== 盘符处理 ======================
+# 垃圾清理页支持选择任意磁盘。这里集中处理「把写死的系统盘路径重映射到目标盘」。
+
+_SYSTEM_DRIVE = (os.environ.get("SystemDrive", "C:") or "C:").rstrip(":\\").upper()[:1] or "C"
+
+
+def normalize_drive(drive: str) -> str:
+    """把 'd' / 'D:' / 'D:\\' 统一成 'D'。非法输入回落到系统盘。"""
+    if not drive:
+        return _SYSTEM_DRIVE
+    ch = str(drive).strip().strip(":\\").upper()[:1]
+    if not ch or not ("A" <= ch <= "Z"):
+        return _SYSTEM_DRIVE
+    return ch
+
+
+def list_drives() -> list:
+    """枚举本机可用盘符。
+
+    GetDriveTypeW 返回值:
+      0 = DRIVE_UNKNOWN,1 = DRIVE_NO_ROOT_DIR(盘符不存在),2 = DRIVE_REMOVABLE,
+      3 = DRIVE_FIXED,4 = DRIVE_REMOTE,5 = DRIVE_CDROM,6 = DRIVE_RAMDISK
+    只保留真正能访问的盘(固定/可移动/网络/内存盘),排除光驱、不存在的盘符,
+    以及已断开连接的网络映射盘(GetDriveTypeW 仍返回 DRIVE_REMOTE,但路径不可达)。
+    """
+    found = []
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        try:
+            dtype = ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\")
+        except Exception:
+            dtype = 0
+        if dtype in (0, 1, 5):     # UNKNOWN / 不存在 / 光驱
+            continue
+        try:
+            if not os.path.exists(f"{letter}:\\"):
+                continue
+        except OSError:
+            continue
+        found.append(letter)
+    return found or [_SYSTEM_DRIVE]
+
+
+def remap_drive_path(path: str, drive: str) -> str:
+    """把写死的系统盘绝对路径重映射到目标盘。
+
+    规则:
+      - `%TARGET_DRIVE%` 占位符 → 目标盘(供「所选盘」类通用清理项使用)
+      - 含 % 环境变量的路径(用户级目录)不重映射 —— 它们不在目标盘上
+      - 以盘符开头的绝对路径(C:\\Windows\\Temp)→ 目标盘(D:\\Windows\\Temp)
+    """
+    if not path:
+        return path
+    drv = normalize_drive(drive)
+    if "%TARGET_DRIVE%" in path.upper():
+        return re.sub(r"%TARGET_DRIVE%", drv + ":", path, flags=re.IGNORECASE)
+    if "%" in path:
+        return path
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path)
+    if not m:
+        return path
+    return f"{drv}:\\{m.group(2)}"
+
+
+def expand_path(p: str, drive: str = None) -> Path:
+    """展开环境变量与用户目录。drive 非空时先把系统盘路径重映射到该盘。"""
+    raw = remap_drive_path(p, drive) if drive else p
+    return Path(os.path.expandvars(os.path.expanduser(raw)))
+
+
+def expand_glob(path: str, drive: str = None) -> list:
+    """把带通配符的路径展开成实际存在的路径列表。
+
+    drive 非空时先做盘符重映射,再在重映射后的父目录下按文件名匹配。
+    """
+    if "*" not in path and "?" not in path:
+        return [path]
+    raw = remap_drive_path(path, drive) if drive else path
+    parent = Path(raw).parent
+    pattern = Path(raw).name
+    if not parent.exists():
+        return []
+    return [str(m) for m in parent.glob(pattern)]
 
 
 def human_size(num) -> str:
@@ -1830,9 +1910,13 @@ def create_restore_point(description: str = "文件管理大师-清理前备份"
         return False
 
 
-def empty_recycle_bin() -> bool:
+def empty_recycle_bin(drive: str = None) -> bool:
+    """清空回收站。drive 非空时只清该盘(root_path 指定盘符)。"""
     try:
-        ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 0x00000007)
+        root = None
+        if drive:
+            root = f"{normalize_drive(drive)}:\\"
+        ctypes.windll.shell32.SHEmptyRecycleBinW(root, None, 0x00000007)
         return True
     except Exception:
         return False
@@ -2172,7 +2256,7 @@ def move_to_recycle_bin_batch(paths: list) -> tuple:
 # ====================== 清理器(原逻辑保留) ======================
 
 
-def _scan_wild_temp(target: dict, cancel=None) -> dict:
+def _scan_wild_temp(target: dict, cancel=None, drive: str = None) -> dict:
     """扫描野生临时文件:在 roots 下递归找匹配 patterns 的文件,
     满足「年龄超过 min_age_days」或「大小超过 min_size」的算可清理。
 
@@ -2190,13 +2274,9 @@ def _scan_wild_temp(target: dict, cancel=None) -> dict:
     total_size = 0
     for root_raw in roots_raw:
         if "*" in root_raw or "?" in root_raw:
-            parent = Path(root_raw).parent
-            pat = Path(root_raw).name
-            if not parent.exists():
-                continue
-            roots = [Path(m) for m in parent.glob(pat)]
+            roots = [Path(m) for m in expand_glob(root_raw, drive)]
         else:
-            roots = [expand_path(root_raw)]
+            roots = [expand_path(root_raw, drive)]
         for root in roots:
             if not root.exists():
                 continue
@@ -2271,7 +2351,7 @@ def _discover_cache_dirs(root: Path, cache_names: set, descend_names: set,
     return found
 
 
-def _scan_app_cache(target: dict, cancel=None) -> dict:
+def _scan_app_cache(target: dict, cancel=None, drive: str = None) -> dict:
     """app_cache 类型:在 scan_roots 下自动发现所有应用的缓存目录。
 
     本机装了 100+ 个 Electron / VSCode 系应用,逐个硬编码缓存路径根本维护不动。
@@ -2292,7 +2372,7 @@ def _scan_app_cache(target: dict, cancel=None) -> dict:
     total = 0
     seen = set()
     for raw in scan_roots:
-        rp = Path(expand_path(raw))
+        rp = Path(expand_path(raw, drive))
         if not rp.exists():
             continue
         # scan_root 本身若就是应用根(如 微信开发者工具\User Data),先看它自己
@@ -2331,7 +2411,7 @@ def _scan_app_cache(target: dict, cancel=None) -> dict:
             "exists": bool(paths), "kind": "app_cache"}
 
 
-def _scan_keep_newest(target: dict, cancel=None) -> dict:
+def _scan_keep_newest(target: dict, cancel=None, drive: str = None) -> dict:
     """keep_newest 类型:目录名形如「家族名-版本号」,每组只保留版本号最大的。
 
     例:ms-playwright 下有 chromium-1243 / chromium-1217 / firefox-1511 ...
@@ -2343,7 +2423,7 @@ def _scan_keep_newest(target: dict, cancel=None) -> dict:
     paths = []
     total = 0
     for raw in scan_roots:
-        rp = Path(expand_path(raw))
+        rp = Path(expand_path(raw, drive))
         if not rp.exists() or not rp.is_dir():
             continue
         if cancel is not None and cancel.is_set():
@@ -2386,7 +2466,16 @@ def _scan_keep_newest(target: dict, cancel=None) -> dict:
             "exists": bool(paths), "kind": "keep_newest"}
 
 
-def _estimate_command_target(target: dict) -> dict:
+def _target_is_system_only(target: dict) -> bool:
+    """判断清理项是否只对系统盘生效。
+
+    command 类型(DISM 组件存储、关闭休眠、卷影副本、系统磁盘清理)都是
+    全局系统操作,作用对象固定是系统盘;选其他盘时这些项一律跳过。
+    """
+    return target.get("kind", "files") == "command"
+
+
+def _estimate_command_target(target: dict, drive: str = None) -> dict:
     """估算 command 类型 target 的释放空间(扫描阶段用)。
     - hibernation_disable: hiberfil.sys 大小
     - vss_shadow_cleanup: 不可预测,返回 0 但 exists=True
@@ -2394,7 +2483,7 @@ def _estimate_command_target(target: dict) -> dict:
     """
     tid = target.get("id", "")
     if tid == "hibernation_disable":
-        p = Path(r"C:\hiberfil.sys")
+        p = Path(expand_path(r"C:\hiberfil.sys", drive))
         if p.exists():
             try:
                 size = p.stat().st_size
@@ -2506,11 +2595,13 @@ def _run_command_target(target: dict) -> dict:
 
 
 class Scanner:
-    def __init__(self, log_callback=None, progress_callback=None):
+    def __init__(self, log_callback=None, progress_callback=None, drive: str = None):
         self.log = log_callback or print
         self.progress = progress_callback or (lambda *a, **kw: None)
         self._cancel = threading.Event()
         self.results = {}
+        # 目标磁盘:None 表示跟随系统盘;显式给 'D' 则把写死的系统盘路径重映射过去
+        self.drive = normalize_drive(drive) if drive else None
 
     def cancel(self):
         self._cancel.set()
@@ -2518,10 +2609,15 @@ class Scanner:
     def scan_target(self, target: dict) -> dict:
         kind = target.get("kind", "files")
         if kind == "command":
-            return _estimate_command_target(target)
+            # 系统级命令项只对系统盘有效,选其他盘时直接跳过
+            if self.drive and self.drive != _SYSTEM_DRIVE:
+                return {"size": 0, "files": 0, "paths": [],
+                        "exists": False, "kind": "command",
+                        "skipped_reason": "系统级操作仅对系统盘生效"}
+            return _estimate_command_target(target, self.drive)
         if kind == "wild_temp":
             try:
-                r = _scan_wild_temp(target, cancel=self._cancel)
+                r = _scan_wild_temp(target, cancel=self._cancel, drive=self.drive)
                 r["exists"] = bool(r.get("files"))
                 r["kind"] = "wild_temp"
                 return r
@@ -2531,7 +2627,7 @@ class Scanner:
                         "exists": False, "kind": "wild_temp"}
         if kind == "app_cache":
             try:
-                r = _scan_app_cache(target, cancel=self._cancel)
+                r = _scan_app_cache(target, cancel=self._cancel, drive=self.drive)
                 self.log(f"  -> 自动发现 {r.get('files', 0)} 个缓存目录")
                 return r
             except Exception as e:
@@ -2540,7 +2636,7 @@ class Scanner:
                         "exists": False, "kind": "app_cache"}
         if kind == "keep_newest":
             try:
-                r = _scan_keep_newest(target, cancel=self._cancel)
+                r = _scan_keep_newest(target, cancel=self._cancel, drive=self.drive)
                 self.log(f"  -> 发现 {r.get('files', 0)} 个旧版本目录")
                 return r
             except Exception as e:
@@ -2551,15 +2647,9 @@ class Scanner:
         r = {"size": 0, "files": 0, "paths": [], "exists": False, "kind": "files"}
         expanded = []
         for p in target["paths"]:
-            if "*" in p or "?" in p:
-                parent = Path(p).parent
-                pattern = Path(p).name
-                if parent.exists():
-                    expanded.extend([str(m) for m in parent.glob(pattern)])
-            else:
-                expanded.append(p)
+            expanded.extend(expand_glob(p, self.drive))
         for p in expanded:
-            ep = expand_path(p)
+            ep = expand_path(p, self.drive)
             if not ep.exists():
                 continue
             r["exists"] = True
@@ -2621,13 +2711,16 @@ class Scanner:
 
 
 class Cleaner:
-    def __init__(self, log_callback=None, progress_callback=None, whitelist=None):
+    def __init__(self, log_callback=None, progress_callback=None, whitelist=None,
+                 drive: str = None):
         self.log = log_callback or print
         self.progress = progress_callback or (lambda *a, **kw: None)
         self._cancel = threading.Event()
         self._pause = threading.Event()
         self._pause.set()
         self.whitelist = whitelist  # dict 或 None
+        # 目标磁盘:与 Scanner 保持一致,保证「扫描看到的」和「删掉的」是同一批路径
+        self.drive = normalize_drive(drive) if drive else None
 
     def cancel(self):
         self._cancel.set()
@@ -2745,7 +2838,7 @@ class Cleaner:
         """app_cache 类型:自动发现缓存目录 → 逐个删除。"""
         self.log(f"  正在自动发现应用缓存: {target.get('name', '')}")
         try:
-            scan = _scan_app_cache(target, cancel=self._cancel)
+            scan = _scan_app_cache(target, cancel=self._cancel, drive=self.drive)
         except Exception as e:
             self.log(f"  扫描失败: {e}")
             return {"removed": 0, "freed": 0, "errors": 1, "skipped": 0}
@@ -2759,7 +2852,7 @@ class Cleaner:
         """keep_newest 类型:找出每组的旧版本目录 → 删除(保留最新)。"""
         self.log(f"  正在查找旧版本残留: {target.get('name', '')}")
         try:
-            scan = _scan_keep_newest(target, cancel=self._cancel)
+            scan = _scan_keep_newest(target, cancel=self._cancel, drive=self.drive)
         except Exception as e:
             self.log(f"  扫描失败: {e}")
             return {"removed": 0, "freed": 0, "errors": 1, "skipped": 0}
@@ -2774,15 +2867,9 @@ class Cleaner:
         result = {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
         expanded = []
         for p in target["paths"]:
-            if "*" in p or "?" in p:
-                parent = Path(p).parent
-                pattern = Path(p).name
-                if parent.exists():
-                    expanded.extend([str(m) for m in parent.glob(pattern)])
-            else:
-                expanded.append(p)
+            expanded.extend(expand_glob(p, self.drive))
         for p in expanded:
-            ep = expand_path(p)
+            ep = expand_path(p, self.drive)
             if not ep.exists():
                 continue
             # 目标级保护:整项跳过。
@@ -2827,7 +2914,7 @@ class Cleaner:
         """wild_temp 类型:重新扫描匹配的文件 → 走并发删除。"""
         result = {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
         try:
-            scan = _scan_wild_temp(target, cancel=self._cancel)
+            scan = _scan_wild_temp(target, cancel=self._cancel, drive=self.drive)
         except Exception as e:
             self.log(f"  扫描失败: {e}")
             _logger.warning("clean_wild_temp scan 失败 id=%s: %s",
@@ -3466,6 +3553,23 @@ def wechat_optionmenu(parent, variable, values, width=8, **kw):
         font=("Microsoft YaHei UI", 10),
         relief="flat", bd=0,
     )
+
+    def _refresh_theme():
+        """主题切换后按新 WC 重设配色(含下拉菜单本身)。"""
+        try:
+            om.config(
+                bg=WC.CARD, fg=WC.TEXT,
+                activebackground=WC.GREEN_LIGHT, activeforeground=WC.TEXT,
+                highlightbackground=WC.BORDER, highlightcolor=WC.GREEN,
+            )
+            om["menu"].config(
+                bg=WC.CARD, fg=WC.TEXT,
+                activebackground=WC.GREEN_LIGHT, activeforeground=WC.TEXT,
+            )
+        except Exception:
+            pass
+
+    om._wc_refresh = _refresh_theme
     return om
 
 
@@ -3638,12 +3742,11 @@ def _build_confirm_dialog(parent, title: str, prompt: str, expected: str):
             "on_cancel": _on_cancel, "result": result}
 
 
-def get_recycle_bin_size() -> int:
+def get_recycle_bin_size(drive: str = None) -> int:
     """估算回收站当前占用字节数。失败返回 0。"""
     try:
-        drive = os.environ.get("SystemDrive", "C:") + "\\"
-        # 用 SHGetFolderLocation 拿回收站路径太重;直接枚举 $Recycle.Bin
-        rb = Path(drive) / "$Recycle.Bin"
+        letter = normalize_drive(drive) if drive else _SYSTEM_DRIVE
+        rb = Path(f"{letter}:\\") / "$Recycle.Bin"
         if not rb.exists():
             return 0
         total = 0
@@ -3696,7 +3799,7 @@ class CleanerTab:
         self._refresh_list()
 
     def _build_disk_card(self):
-        """顶部:磁盘信息 + 可清理总量 + 本次进度。"""
+        """顶部:磁盘选择 + 磁盘信息 + 可清理总量。"""
         disk_card = Card(self.parent, padding=14)
         disk_card.pack(fill=tk.X, padx=0, pady=(0, 8))
 
@@ -3706,6 +3809,22 @@ class CleanerTab:
         # 左:磁盘信息
         left = tk.Frame(top, bg=WC.CARD)
         left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # 磁盘选择行:默认系统盘,可选其他磁盘
+        sel_row = tk.Frame(left, bg=WC.CARD)
+        sel_row.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(sel_row, text="目标磁盘", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        self.drive_var = tk.StringVar(value=_SYSTEM_DRIVE)
+        self.drive_menu = wechat_optionmenu(
+            sel_row, self.drive_var, list_drives(), width=6,
+        )
+        self.drive_menu.pack(side=tk.LEFT)
+        self.drive_menu.bind("<<OptionMenuVarChanged>>", self._on_drive_changed)
+        tk.Label(sel_row, text="系统级操作(组件存储/休眠/卷影)仅对系统盘生效",
+                 font=("Microsoft YaHei UI", 8),
+                 bg=WC.CARD, fg=WC.TEXT3, anchor="w").pack(side=tk.LEFT, padx=(10, 0))
+
         self.disk_total_lbl = tk.Label(left, text="C 盘总容量: -",
                                        font=("Microsoft YaHei UI", 10),
                                        bg=WC.CARD, fg=WC.TEXT2, anchor=tk.W)
@@ -3830,17 +3949,32 @@ class CleanerTab:
                        font=("Microsoft YaHei UI", 9), relief="flat", bd=0
                        ).pack(side=tk.LEFT, padx=(16, 0))
 
+    def _selected_drive(self) -> str:
+        """当前选中的目标磁盘(归一化为单字母)。"""
+        return normalize_drive(self.drive_var.get())
+
+    def _on_drive_changed(self, _event=None):
+        """切换目标磁盘:清空旧扫描结果,刷新磁盘信息。"""
+        drive = self._selected_drive()
+        if self.scan_results:
+            self.log(f"[磁盘] 目标切换为 {drive}: 盘,已清空上次扫描结果", "info")
+            self.scan_results = {}
+            self._refresh_list()
+            self._update_cleanable_summary()
+        self._refresh_disk()
+
     def _refresh_disk(self):
-        info = get_disk_usage("C")
+        drive = self._selected_drive()
+        info = get_disk_usage(drive)
         if info.get("error"):
             self.disk_total_lbl.config(text=f"获取失败: {info['error']}")
             return
-        self.disk_total_lbl.config(text=f"C 盘总容量: {human_size(info['total'])}")
+        self.disk_total_lbl.config(text=f"{drive} 盘总容量: {human_size(info['total'])}")
         self.disk_used_lbl.config(text=f"已用 {human_size(info['used'])} / 可用 {human_size(info['free'])}")
         pct = info["percent"]
         self.disk_bar["value"] = pct
         self.disk_percent_lbl.config(text=f"使用率: {pct:.1f}%", fg=WC.RED if pct > 85 else (WC.ORANGE if pct > 70 else WC.TEXT3))
-        self.set_status(f"磁盘就绪 C 盘 {pct:.1f}%")
+        self.set_status(f"磁盘就绪 {drive} 盘 {pct:.1f}%")
 
     def _render_target_row(self, parent, target, name_color, tag_text):
         """渲染单个清理项行(用于三档分组复用)。"""
@@ -3930,15 +4064,15 @@ class CleanerTab:
         )
         for t in safe_items:
             self._render_target_row(self.list_inner, t, WC.TEXT, "")
-        # ====== 一-2、本机专属组(按这台电脑实测定制) ======
+        # ====== 一-2、本机优化组(通用缓存规则) ======
         local_items = buckets["local"]
         local_total = group_total(local_items)
         self._render_section_header(
-            self.list_inner, f"本机专属(按本机实测定制 · {_mp.PROFILE_BUILT})", WC.BLUE,
+            self.list_inner, "本机优化(通用缓存规则,默认勾选)", WC.BLUE,
             len(local_items), local_total,
         )
         for t in local_items:
-            self._render_target_row(self.list_inner, t, WC.BLUE, "★ 本机")
+            self._render_target_row(self.list_inner, t, WC.BLUE, "★ 优化")
         # ====== 二、谨慎组 ======
         caution_items = buckets["caution"]
         caution_total = group_total(caution_items)
@@ -3947,8 +4081,8 @@ class CleanerTab:
             len(caution_items), caution_total,
         )
         for t in caution_items:
-            # 本机档案来源的项额外打标(可能同时是「谨慎」和「本机」)
-            tag = "★ 本机 · ⚠ 谨慎" if t.get("source") == "machine" else "⚠ 谨慎"
+            # 本机档案来源的项额外打标(可能同时是「谨慎」和「优化」)
+            tag = "★ 优化 · ⚠ 谨慎" if t.get("source") == "machine" else "⚠ 谨慎"
             self._render_target_row(self.list_inner, t, WC.ORANGE, tag)
         # ====== 三、高级组(折叠) ======
         advanced_items = buckets["advanced"]
@@ -4090,12 +4224,14 @@ class CleanerTab:
             self.clean_btn.config(state=tk.DISABLED)
             self.cancel_btn.config(state=tk.NORMAL)
             self._refresh_disk()
-            self.set_status("扫描中...", 0)
+            drive = self._selected_drive()
+            self.set_status(f"扫描 {drive} 盘中...", 0)
             self.scanner = Scanner(
                 log_callback=lambda *a, **kw: self.log(a[0] if a else ""),
                 progress_callback=lambda *a, **kw: self.set_status(
                     a[1] if len(a) > 1 else "", a[0] if a else 0
                 ),
+                drive=drive,
             )
             threading.Thread(target=self._scan_worker, daemon=True).start()
         except Exception as e:
@@ -4141,6 +4277,18 @@ class CleanerTab:
 
         # 按 level 分类
         selected_targets = [t for t in CLEAN_TARGETS if t["id"] in selected]
+        drive = self._selected_drive()
+        # 选非系统盘时,系统级命令项(DISM/休眠/卷影)不执行
+        if drive != _SYSTEM_DRIVE:
+            skipped_system = [t for t in selected_targets if _target_is_system_only(t)]
+            if skipped_system:
+                selected_targets = [t for t in selected_targets
+                                    if not _target_is_system_only(t)]
+                selected = [t["id"] for t in selected_targets]
+                self.log(
+                    f"[磁盘] 目标为 {drive} 盘,已跳过 {len(skipped_system)} 个"
+                    f"系统级操作(仅对系统盘生效)", "warn",
+                )
         local = [t for t in selected_targets if t["level"] == Level.LOCAL]
         caution = [t for t in selected_targets if t["level"] == Level.CAUTION]
         advanced = [t for t in selected_targets if t["level"] == Level.ADVANCED]
@@ -4149,10 +4297,11 @@ class CleanerTab:
         total_freed = sum(self.scan_results.get(t["id"], {}).get("size", 0)
                           for t in selected_targets)
         msg = f"将清理 {len(selected)} 个项目,预计可释放 {human_size(total_freed)}。\n\n"
+        msg += f"目标磁盘: {drive} 盘\n"
         if local:
             names = "、".join(t["name"] for t in local[:3])
             more = f"等 {len(local)} 个" if len(local) > 3 else ""
-            msg += f"★ 包含本机专属项(按本机实测定制): {names}{more}\n"
+            msg += f"★ 包含本机优化项(通用缓存规则): {names}{more}\n"
         if caution:
             names = "、".join(t["name"] for t in caution[:3])
             more = f"等 {len(caution)} 个" if len(caution) > 3 else ""
@@ -4205,6 +4354,7 @@ class CleanerTab:
                 a[1] if len(a) > 1 else "", a[0] if a else 0
             ),
             whitelist=load_whitelist(),
+            drive=drive,
         )
         threading.Thread(target=self._clean_worker, args=(selected,), daemon=True).start()
 
@@ -4274,10 +4424,11 @@ class CleanerTab:
 
             # UX 改进:回收站二次确认(显示体积)
             if self.empty_recycle_var.get():
-                rb_size = get_recycle_bin_size()
+                drive = self._selected_drive()
+                rb_size = get_recycle_bin_size(drive)
                 size_str = human_size(rb_size) if rb_size else "未知"
                 self.log(
-                    f"[回收站] 当前占用 {size_str},准备清空 ...", "info",
+                    f"[回收站] {drive} 盘当前占用 {size_str},准备清空 ...", "info",
                 )
                 self.parent.after(
                     0,
@@ -4307,14 +4458,15 @@ class CleanerTab:
     def _confirm_and_empty_recycle(self, rb_size: int):
         """UX:清空回收站前二次确认,显示体积。"""
         size_str = human_size(rb_size) if rb_size else "未知体积"
+        drive = self._selected_drive()
         try:
             ok = messagebox.askyesno(
                 "确认:清空回收站",
-                f"即将清空回收站,当前占用 {size_str}。\n\n"
+                f"即将清空 {drive} 盘回收站,当前占用 {size_str}。\n\n"
                 f"清空后将无法从回收站恢复。\n\n是否继续?",
             )
             if ok:
-                self._rb_success = bool(empty_recycle_bin())
+                self._rb_success = bool(empty_recycle_bin(drive))
             else:
                 self.log("[回收站] 用户取消", "info")
                 self._rb_success = False
@@ -5585,8 +5737,8 @@ def run_cli():
     """CLI 模式入口。所有 input() 调用通过 _safe_input 兜底,避免无 stdin 时崩溃。"""
     print(f"{APP_NAME} V{APP_VERSION} (CLI 模式)")
     print("=" * 60)
-    info = get_disk_usage("C")
-    print(f"C 盘: {human_size(info['used'])} / {human_size(info['total'])} ({info['percent']:.1f}%)")
+    info = get_disk_usage(_SYSTEM_DRIVE)
+    print(f"{_SYSTEM_DRIVE} 盘: {human_size(info['used'])} / {human_size(info['total'])} ({info['percent']:.1f}%)")
     print("\n选项:1.清理  2.大文件  3.文件夹大小  4.重复文件  q.退出")
     choice = _safe_input("> ", "q").strip()
     if choice == "1":
@@ -5672,14 +5824,14 @@ def _print_profile(as_json: bool = False) -> None:
         }, ensure_ascii=False, indent=2))
         return
     print("=" * 64)
-    print(f"  {APP_NAME} V{APP_VERSION} —— 本机档案")
+    print(f"  {APP_NAME} V{APP_VERSION} —— 规则档案")
     print("=" * 64)
     print(f"  主机     : {info.get('hostname')}  用户: {info.get('username')}")
     print(f"  档案版本 : {_mp.PROFILE_VERSION}  (构建于 {_mp.PROFILE_BUILT})")
     print(f"  管理员   : {'是' if is_admin() else '否(仅用户级清理可用)'}")
     print(f"  档案匹配 : {'✓ 是这台机器' if info.get('matched') else '✗ 可能不是这台机器'}")
     print(f"  已识别应用: {', '.join(info.get('detected_apps') or []) or '(无)'}")
-    print(f"  本机专属清理项: {len(MACHINE_TARGET_IDS)} 个")
+    print(f"  本机优化清理项: {len(MACHINE_TARGET_IDS)} 个")
     print(f"\n  说明: {_mp.PROFILE_NOTE}")
     print(f"\n  保护路径前缀 ({len(_mp.protect_prefixes())} 条,一律不动):")
     for p in (_mp.PROTECT_PREFIXES if hasattr(_mp, "PROTECT_PREFIXES") else [])[:20]:
@@ -5760,8 +5912,11 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
     if not want_scan:
         _print_profile(False)
         print("\n用法: cleaner.py [--profile] [--scan] [--clean] "
-              "[--level safe|local|caution|advanced|all] [--ids a,b] [--json] [--yes]")
+              "[--level safe|local|caution|advanced|all] [--ids a,b] "
+              "[--drive D] [--json] [--yes]")
         return 0
+
+    drive = normalize_drive(arg("--drive", "")) if "--drive" in argv else None
 
     try:
         targets = _headless_targets(arg("--ids", ""), arg("--level", "all"))
@@ -5771,6 +5926,15 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
     if not targets:
         print("没有匹配到任何清理项")
         return 2
+
+    # 选非系统盘时,系统级命令项(DISM/休眠/卷影/cleanmgr)不执行
+    if drive and drive != _SYSTEM_DRIVE:
+        system_only = [t["id"] for t in targets if _target_is_system_only(t)]
+        if system_only:
+            targets = [t for t in targets if not _target_is_system_only(t)]
+            if not as_json:
+                print(f"⚠ 目标为 {drive} 盘,已跳过 {len(system_only)} 个"
+                      f"系统级操作(仅对系统盘生效): {', '.join(system_only)}")
 
     # 非管理员时跳过需要提权的 advanced 项,并明确告知
     admin = is_admin()
@@ -5789,13 +5953,15 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
         if not as_json:
             print(*a, **kw)
 
-    sc = Scanner(log_callback=_log)
+    sc = Scanner(log_callback=_log, drive=drive)
     sc.scan_all([t["id"] for t in targets])
 
+    target_drive = drive or _SYSTEM_DRIVE
     total = sum(r.get("size", 0) for r in sc.results.values())
     if as_json:
         payload = {
-            "disk": get_disk_usage("C"),
+            "disk": get_disk_usage(target_drive),
+            "drive": target_drive,
             "total_cleanable": total,
             "skipped_admin_only": skipped_admin,
             "results": {
@@ -5816,6 +5982,7 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
             return 0
     else:
         print("\n" + "=" * 64)
+        print(f"  目标磁盘: {target_drive} 盘")
         print(f"  可清理合计: {human_size(total)}")
         print("=" * 64)
         for tid, r in sorted(sc.results.items(), key=lambda kv: -kv[1].get("size", 0)):
@@ -5837,16 +6004,16 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
             print("已取消")
             return 0
 
-    before = get_disk_usage("C")["free"]
-    cl = Cleaner(log_callback=_log)
+    before = get_disk_usage(target_drive)["free"]
+    cl = Cleaner(log_callback=_log, drive=drive)
     stats = cl.clean_all([t["id"] for t in targets])
-    after = get_disk_usage("C")["free"]
+    after = get_disk_usage(target_drive)["free"]
     if as_json:
         print(json.dumps({"clean": stats, "free_before": before,
                           "free_after": after}, ensure_ascii=False, indent=2))
     else:
         print(f"\n完成:释放 {human_size(stats.get('freed', 0))},"
-              f"C 盘可用 {human_size(before)} → {human_size(after)}")
+              f"{target_drive} 盘可用 {human_size(before)} → {human_size(after)}")
         if stats.get("errors"):
             print(f"⚠ 有 {stats['errors']} 处失败(通常是文件被占用,关闭对应程序后重跑即可)")
     return 0
