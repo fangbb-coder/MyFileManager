@@ -620,16 +620,21 @@ class SyncEngine:
                 self._log_message(f"{tag}哈希进度: {pct:.0f}% ({done}/{total})")
         return result
 
-    def compare_directories(self, dir_a: str, dir_b: str, ignore_patterns: Optional[List[str]] = None) -> List[Tuple[str, str, str, str]]:
-        """按相对路径比较两个目录，返回路径、状态及两侧完整路径。"""
+    def compare_directories(self, dir_a: str, dir_b: str, ignore_patterns: Optional[List[str]] = None,
+                            compute_hash: bool = False) -> List[Tuple[str, str, str, str]]:
+        """按相对路径比较两个目录，返回路径、状态及两侧完整路径。
+
+        compare_hash=True 时，对大小与修改时间都一致的文件再比 MD5，
+        避免「同大小但内容不同」被判成相同。文件较多时明显变慢。
+        """
         if isinstance(ignore_patterns, str):
             ignore_patterns = parse_ignore_patterns(ignore_patterns)
         self._stop_requested = False
         self._pause_requested = False
-        files_a = self._scan_files(dir_a, ignore_patterns)
+        files_a = self._scan_files(dir_a, ignore_patterns, compute_hash=compute_hash)
         if self._stop_requested:
             return []
-        files_b = self._scan_files(dir_b, ignore_patterns)
+        files_b = self._scan_files(dir_b, ignore_patterns, compute_hash=compute_hash)
         if self._stop_requested:
             return []
 
@@ -641,7 +646,13 @@ class SyncEngine:
                 status = "only_b"
             elif info_b is None:
                 status = "only_a"
-            elif info_a["size"] != info_b["size"] or info_a["mtime"] != info_b["mtime"]:
+            elif info_a["size"] != info_b["size"]:
+                status = "different"
+            elif compute_hash:
+                # 哈希模式只看内容，不看修改时间：
+                # 同一份文件被改过时间戳但内容未变，应判为相同。
+                status = "same" if info_a.get("hash") == info_b.get("hash") else "different"
+            elif info_a["mtime"] != info_b["mtime"]:
                 status = "different"
             else:
                 status = "same"

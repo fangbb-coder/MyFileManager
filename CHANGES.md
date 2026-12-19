@@ -161,3 +161,36 @@
 - `tests/test_all.py` 新增 1 项：`cleaner.spec` 必须为 `uac_admin=False`（防止回退成强制提权）。
 - `tests/test_machine_profile.py` 新增 7 项回归：含环境变量的通配路径能展开、多级通配路径能展开、单文件体积统计正确、单文件清理项报出真实体积、选盘后磁盘信息跟着变、不可读盘清空显示、扫描期间锁死盘符选择。
 - 验证：`tests/test_all.py` 72 项通过；`tests/test_functional.py` 98 项通过；`tests/test_machine_profile.py` 35 项通过；八页界面冒烟通过；打包后 exe 实测启动无 UAC、窗口标题正常、盘符切换联动正常。
+
+## 10. 清理项分组全选 + 目录比较/双侧复制（2026-12-19）
+
+### 清理页：分组级全选 / 反选
+- **需求**：谨慎与高级档原先没有分组级全选，只能一个一个勾。
+- 实现：`CleanerTab._render_section_header()` 增加 `levels` 参数，标题行右侧渲染「全选 / 反选」两个幽灵按钮。
+- 新增 `CleanerTab._group_target_ids(levels)`：按档位取清理项 id，**只作用于本组**，不影响其他档位。
+- 新增 `CleanerTab._set_group_checked(levels, value)`：`value=True` 全选，`value=None` 反选（`1 - 当前值`）。
+- 四个分组（安全 / 本机优化 / 谨慎 / 高级）都带上了组内全选；高级组折叠状态下按钮常驻标题行。
+- 勾选状态新增 `IntVar` write trace → `_on_check_changed()` → `_update_cleanable_summary()`，组内全选后「可清理空间」立即刷新（原先只有扫描/清理结束才更新）。
+
+### 文件夹同步页：只看不改 + 双侧复制
+| 改动 | 说明 |
+|---|---|
+| 「比较两文件夹（只看不改）」按钮 | 独立于「执行同步」的比较入口，**只读**，不写任何文件 |
+| 差异表新增 A / B 双侧标记列 | 表头加 `sel_a` / `sel_b` 两列，点单元格打 `✓`；「标记全部 A 侧 / B 侧 / 清除标记」批量操作 |
+| 「复制到右边（A → B）」「复制到左边（B → A）」 | 取代原「复制所选 A→B / B→A」；**优先按双侧标记取源**，无标记时退回表格行选中 |
+| 复制后自动刷新差异 | `_copy_diff_done()` → `_run_compare()` 重新比较并重绘，刚复制的文件状态立刻变「相同」 |
+| 「按内容比对（MD5，较慢）」开关 | 关闭时按 size+mtime 判定；开启后按 MD5 判定，能识别「同大小不同内容」 |
+| 「执行同步（按上方所选模式）」 | 明确语义：比较看差异 → 选模式 → 再执行同步 |
+
+- 按钮状态统一由 `_set_controls_enabled(enabled)` 管控，忙碌期间（比较/复制/同步）全部写操作按钮禁用，避免并发触发。
+- 比较前增加「两文件夹互相包含」检查（此前只有「不能相同」），防止把父目录当子目录比较。
+
+### 引擎：`SyncEngine.compare_directories` 增加 `compute_hash`
+- 签名新增 `compute_hash: bool = False`。
+- 默认行为不变（size + mtime 判定）。
+- `compute_hash=True` 时按 MD5 判定，且**不看修改时间** —— 同一份文件被改过时间戳但内容未变，应判为「相同」而不是「不同」。
+
+### 测试
+- 新增 `tests/test_folder_compare.py`（27 项）：分组档位完整性、谨慎/高级分组互不串扰、只比较不写文件、四种差异状态识别、哈希模式判定、忽略规则生效、复制后差异状态自动同步、B → A 反向复制。
+- 验证：`tests/test_all.py` 72 项通过；`tests/test_functional.py` 98 项通过；`tests/test_machine_profile.py` 35 项通过；`tests/test_folder_compare.py` 27 项通过；GUI 冒烟通过（分组全选只影响本组、「只比较不操作」不产生任何写操作、复制后差异表自动刷新）。
+

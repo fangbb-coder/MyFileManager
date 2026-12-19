@@ -4052,6 +4052,7 @@ class CleanerTab:
         if var is None:
             var = tk.IntVar(value=1 if target["level"] in (Level.SAFE, Level.LOCAL) else 0)
             self.check_vars[target["id"]] = var
+            var.trace_add("write", lambda *a: self._on_check_changed())
         chk = tk.Checkbutton(
             row, variable=var,
             bg=WC.CARD, fg=WC.TEXT,
@@ -4090,8 +4091,8 @@ class CleanerTab:
             tk.Label(right, text="未扫描", font=("Microsoft YaHei UI", 9),
                      bg=WC.CARD, fg=WC.TEXT3).pack(anchor=tk.E)
 
-    def _render_section_header(self, parent, title, color, count, total_size):
-        """渲染分组标题(安全/谨慎/高级)。"""
+    def _render_section_header(self, parent, title, color, count, total_size, levels=()):
+        """渲染分组标题(安全/本机优化/谨慎/高级),可带组内全选/反选按钮。"""
         hdr = tk.Frame(parent, bg=WC.CARD)
         hdr.pack(fill=tk.X, padx=4, pady=(10, 4))
         size_str = f" · 已发现 {human_size(total_size)}" if total_size else ""
@@ -4100,6 +4101,36 @@ class CleanerTab:
                  font=("Microsoft YaHei UI", 9, "bold"),
                  bg=WC.CARD, fg=color, anchor=tk.W
                  ).pack(side=tk.LEFT)
+        if levels:
+            self._add_group_buttons(hdr, levels)
+
+    def _add_group_buttons(self, parent, levels):
+        """在分组标题右侧加「全选 / 反选」,只作用于该分组。"""
+        btn_row = tk.Frame(parent, bg=WC.CARD)
+        btn_row.pack(side=tk.RIGHT)
+        wechat_button(
+            btn_row, "全选", lambda: self._set_group_checked(levels, True),
+            kind="ghost", font=("Microsoft YaHei UI", 8), padx=8, pady=2,
+        ).pack(side=tk.LEFT, padx=2)
+        wechat_button(
+            btn_row, "反选", lambda: self._set_group_checked(levels, None),
+            kind="ghost", font=("Microsoft YaHei UI", 8), padx=8, pady=2,
+        ).pack(side=tk.LEFT, padx=2)
+
+    def _group_target_ids(self, levels):
+        """返回指定档位档的清理项 id 列表(levels 为 Level 集合)。"""
+        wanted = {lv.value if hasattr(lv, "value") else str(lv) for lv in levels}
+        return [t["id"] for t in CLEAN_TARGETS
+                if (t.get("level").value if hasattr(t.get("level"), "value")
+                    else str(t.get("level"))) in wanted]
+
+    def _set_group_checked(self, levels, value):
+        """组内全选(value=True)或反选(value=None)。"""
+        for tid in self._group_target_ids(levels):
+            var = self.check_vars.get(tid)
+            if var is None:
+                continue
+            var.set(1 - var.get() if value is None else (1 if value else 0))
 
     def _refresh_list(self):
         """四档分组渲染:safe / local / caution / advanced,advanced 默认折叠。"""
@@ -4121,7 +4152,7 @@ class CleanerTab:
         safe_total = group_total(safe_items)
         self._render_section_header(
             self.list_inner, "安全(默认勾选,放心清理)", WC.GREEN,
-            len(safe_items), safe_total,
+            len(safe_items), safe_total, levels=(Level.SAFE,),
         )
         for t in safe_items:
             self._render_target_row(self.list_inner, t, WC.TEXT, "")
@@ -4130,7 +4161,7 @@ class CleanerTab:
         local_total = group_total(local_items)
         self._render_section_header(
             self.list_inner, "本机优化(通用缓存规则,默认勾选)", WC.BLUE,
-            len(local_items), local_total,
+            len(local_items), local_total, levels=(Level.LOCAL,),
         )
         for t in local_items:
             self._render_target_row(self.list_inner, t, WC.BLUE, "★ 优化")
@@ -4139,7 +4170,7 @@ class CleanerTab:
         caution_total = group_total(caution_items)
         self._render_section_header(
             self.list_inner, "谨慎(默认不勾,可能影响加速或无法卸载旧更新)", WC.ORANGE,
-            len(caution_items), caution_total,
+            len(caution_items), caution_total, levels=(Level.CAUTION,),
         )
         for t in caution_items:
             # 本机档案来源的项额外打标(可能同时是「谨慎」和「优化」)
@@ -4162,6 +4193,7 @@ class CleanerTab:
             bg=WC.CARD, fg=adv_title_color, anchor=tk.W, cursor="hand2",
         )
         adv_title_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._add_group_buttons(adv_hdr, (Level.ADVANCED,))
         # 容器,根据状态 pack/forget
         self.adv_container = tk.Frame(self.list_inner, bg=WC.CARD)
         for t in advanced_items:
@@ -4191,6 +4223,13 @@ class CleanerTab:
         """仅安全 = 通用安全项 + 本机专属项(本机项都是实测过的可再生缓存)。"""
         for t in CLEAN_TARGETS:
             self.check_vars[t["id"]].set(1 if t["level"] in (Level.SAFE, Level.LOCAL) else 0)
+
+    def _on_check_changed(self):
+        """任一勾选状态变化 → 刷新可清理统计。"""
+        try:
+            self._update_cleanable_summary()
+        except Exception:
+            pass
 
     def _update_cleanable_summary(self):
         total = 0

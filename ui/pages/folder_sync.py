@@ -35,6 +35,7 @@ class FolderSyncPage(tk.Frame):
         self.busy = False
         self.diff_results = []
         self.diff_row_data = {}
+        self.side_marks = {}
         self._log_queue = queue.Queue()
 
         self._build()
@@ -91,8 +92,8 @@ class FolderSyncPage(tk.Frame):
         actions = tk.Frame(self, bg=WC.BG)
         actions.pack(fill=tk.X, pady=(0, tokens.SM))
 
-        self.start_btn = make_button(actions, self.core, "开始同步", self._on_start,
-                                     kind="primary", padx=tokens.LG, pady=5)
+        self.start_btn = make_button(actions, self.core, "执行同步（按上方所选模式）",
+                                     self._on_start, kind="primary", padx=tokens.LG, pady=5)
         self.start_btn.pack(side=tk.LEFT)
 
         self.pause_btn = make_button(actions, self.core, "暂停", self._on_pause,
@@ -136,24 +137,29 @@ class FolderSyncPage(tk.Frame):
 
         hint = HintLabel(
             self, self.core,
-            "说明：单向同步会用源目录覆盖目标；双向同步取修改时间较新者；"
-            "同步删除仅移入回收站，双向模式只记录差异。",
+            "说明：先点「比较两文件夹（只看不改）」查看差异，再按需选择「复制到左边/右边」"
+            "或切换上方同步模式后点「执行同步」。单向同步会用源目录覆盖目标；"
+            "双向同步取修改时间较新者；同步删除仅移入回收站，双向模式只记录差异。",
         )
         hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.XS, 0))
 
         diff_card = Card(self, self.core, padding=tokens.SM)
         diff_card.pack(fill=tk.BOTH, expand=True, pady=(0, 0))
-        cols = ("status", "path", "a_size", "b_size")
+        cols = ("sel_a", "status", "path", "sel_b", "a_size", "b_size")
         self.diff_tree = ttk.Treeview(
             diff_card.body, columns=cols, show="headings", height=7,
             style="WC.Treeview", selectmode="extended",
         )
+        self.diff_tree.heading("sel_a", text="A")
         self.diff_tree.heading("status", text="状态")
         self.diff_tree.heading("path", text="相对路径")
+        self.diff_tree.heading("sel_b", text="B")
         self.diff_tree.heading("a_size", text="A 大小")
         self.diff_tree.heading("b_size", text="B 大小")
+        self.diff_tree.column("sel_a", width=34, anchor=tk.CENTER, stretch=False)
         self.diff_tree.column("status", width=70, anchor=tk.CENTER, stretch=False)
-        self.diff_tree.column("path", width=460, anchor=tk.W)
+        self.diff_tree.column("path", width=380, anchor=tk.W)
+        self.diff_tree.column("sel_b", width=34, anchor=tk.CENTER, stretch=False)
         self.diff_tree.column("a_size", width=100, anchor=tk.E, stretch=False)
         self.diff_tree.column("b_size", width=100, anchor=tk.E, stretch=False)
         self.diff_tree.tag_configure("odd", background=WC.CARD)
@@ -165,6 +171,7 @@ class FolderSyncPage(tk.Frame):
         self.diff_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         diff_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.diff_tree.bind("<Double-1>", self._open_diff_location)
+        self.diff_tree.bind("<Button-1>", self._on_diff_click)
 
     def _build_diff_actions(self, diff_actions):
         WC = self.core.WC
@@ -180,25 +187,58 @@ class FolderSyncPage(tk.Frame):
 
         controls = tk.Frame(diff_actions, bg=WC.BG)
         controls.pack(fill=tk.X)
-        self.refresh_diff_btn = make_button(
-            controls, self.core, "刷新差异", self._on_refresh_diff,
+        # ① 只看不改：仅比较两个文件夹，不做任何写操作
+        self.compare_btn = make_button(
+            controls, self.core, "比较两文件夹（只看不改）", self._on_compare_only,
+            kind="primary", padx=tokens.MD, pady=4,
+        )
+        self.compare_btn.pack(side=tk.LEFT)
+        # ③ 双侧复制：把所选行复制到右/左一侧
+        self.copy_right_btn = make_button(
+            controls, self.core, "复制到右边（A → B）",
+            lambda: self._on_copy_to_side(to_right=True),
             kind="secondary", padx=tokens.MD, pady=4,
         )
-        self.refresh_diff_btn.pack(side=tk.LEFT)
-        make_button(
-            controls, self.core, "复制所选 A → B", lambda: self._on_copy_diff("a_to_b"),
+        self.copy_right_btn.pack(side=tk.LEFT, padx=(tokens.SM, 0))
+        self.copy_left_btn = make_button(
+            controls, self.core, "复制到左边（B → A）",
+            lambda: self._on_copy_to_side(to_right=False),
             kind="secondary", padx=tokens.MD, pady=4,
+        )
+        self.copy_left_btn.pack(side=tk.LEFT, padx=(tokens.SM, 0))
+        # ④ 双侧标记：批量勾选 A / B 侧，或清除标记
+        make_button(
+            controls, self.core, "标记全部 A 侧", lambda: self._mark_all_side("a"),
+            kind="ghost", padx=tokens.MD, pady=4,
         ).pack(side=tk.LEFT, padx=(tokens.SM, 0))
         make_button(
-            controls, self.core, "复制所选 B → A", lambda: self._on_copy_diff("b_to_a"),
-            kind="secondary", padx=tokens.MD, pady=4,
+            controls, self.core, "标记全部 B 侧", lambda: self._mark_all_side("b"),
+            kind="ghost", padx=tokens.MD, pady=4,
         ).pack(side=tk.LEFT, padx=(tokens.SM, 0))
+        make_button(
+            controls, self.core, "清除标记", self._clear_marks,
+            kind="ghost", padx=tokens.MD, pady=4,
+        ).pack(side=tk.LEFT, padx=(tokens.SM, 0))
+
+        opts = tk.Frame(diff_actions, bg=WC.BG)
+        opts.pack(fill=tk.X, pady=(tokens.XS, 0))
         self.only_diff_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
-            controls, text="仅显示差异", variable=self.only_diff_var,
+            opts, text="仅显示差异", variable=self.only_diff_var,
             command=self._render_diff, bg=WC.BG, fg=WC.TEXT,
             activebackground=WC.BG, activeforeground=WC.TEXT, selectcolor=WC.BG,
             font=tokens.FONT_SMALL, relief="flat", bd=0, highlightthickness=0,
+        ).pack(side=tk.LEFT)
+        self.hash_compare_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            opts, text="按内容比对（MD5，较慢）", variable=self.hash_compare_var,
+            command=self._on_refresh_diff, bg=WC.BG, fg=WC.TEXT,
+            activebackground=WC.BG, activeforeground=WC.TEXT, selectcolor=WC.BG,
+            font=tokens.FONT_SMALL, relief="flat", bd=0, highlightthickness=0,
+        ).pack(side=tk.LEFT, padx=(tokens.LG, 0))
+        tk.Label(
+            opts, text="提示：双击行可打开所在目录；复制后差异状态会自动刷新。",
+            font=tokens.FONT_SMALL, bg=WC.BG, fg=WC.TEXT3,
         ).pack(side=tk.RIGHT)
 
     def _path_row(self, parent, label, var, browse_cmd):
@@ -276,10 +316,9 @@ class FolderSyncPage(tk.Frame):
             self.log_fn("[同步] 双向模式的“同步删除”只记录差异，不删除文件", "info")
 
         self.busy = True
-        self.start_btn.config(state=tk.DISABLED)
+        self._set_controls_enabled(False)
         self.pause_btn.config(state=tk.NORMAL, text="暂停")
         self.stop_btn.config(state=tk.NORMAL)
-        self.refresh_diff_btn.config(state=tk.DISABLED)
         self.progress_bar["value"] = 0
         self.progress_lbl.config(text="正在准备同步...")
         self.current_lbl.config(text="")
@@ -373,7 +412,15 @@ class FolderSyncPage(tk.Frame):
             self.progress_lbl.config(text="已暂停")
             self.status_fn("同步已暂停")
 
+    def _on_compare_only(self):
+        """只比较两个文件夹，不做任何写操作。"""
+        self._run_compare()
+
     def _on_refresh_diff(self):
+        """比较完成后自动刷新差异（复制/同步后调用）。"""
+        self._run_compare()
+
+    def _run_compare(self):
         if self.busy:
             return
         dir_a = self.source_var.get().strip()
@@ -384,25 +431,35 @@ class FolderSyncPage(tk.Frame):
         if os.path.normcase(os.path.abspath(dir_a)) == os.path.normcase(os.path.abspath(dir_b)):
             self.log_fn("[比较] 两个文件夹不能相同", "warn")
             return
+        try:
+            a_abs = os.path.normcase(os.path.abspath(dir_a))
+            b_abs = os.path.normcase(os.path.abspath(dir_b))
+            if os.path.commonpath([a_abs, b_abs]) in (a_abs, b_abs):
+                self.log_fn("[比较] 两个文件夹不能互相包含", "warn")
+                return
+        except ValueError:
+            pass
 
         self.busy = True
-        self.start_btn.config(state=tk.DISABLED)
-        self.pause_btn.config(state=tk.DISABLED, text="暂停")
+        self._set_controls_enabled(False)
         self.stop_btn.config(state=tk.NORMAL)
-        self.refresh_diff_btn.config(state=tk.DISABLED)
         self.diff_count_lbl.config(text="正在比较...")
         self.status_fn("正在比较目录...", 0.0)
         self.engine = SyncEngine()
         self.engine.set_log_callback(self._on_engine_log)
         threading.Thread(
-            target=self._diff_worker, args=(dir_a, dir_b, self.ignore_var.get().strip() or None),
+            target=self._diff_worker,
+            args=(dir_a, dir_b, self.ignore_var.get().strip() or None,
+                  bool(self.hash_compare_var.get())),
             daemon=True,
         ).start()
 
-    def _diff_worker(self, dir_a, dir_b, ignore):
+    def _diff_worker(self, dir_a, dir_b, ignore, use_hash):
         result = []
         try:
-            result = self.engine.compare_directories(dir_a, dir_b, ignore_patterns=ignore)
+            result = self.engine.compare_directories(
+                dir_a, dir_b, ignore_patterns=ignore, compute_hash=use_hash,
+            )
         except Exception as exc:
             self._log_queue.put(f"[比较] 出错: {exc}")
         finally:
@@ -411,9 +468,8 @@ class FolderSyncPage(tk.Frame):
     def _on_diff_done(self, result):
         stopped = bool(self.engine and self.engine.is_stopped())
         self.busy = False
-        self.start_btn.config(state=tk.NORMAL)
+        self._set_controls_enabled(True)
         self.stop_btn.config(state=tk.DISABLED)
-        self.refresh_diff_btn.config(state=tk.NORMAL)
         self.diff_results = list(result or [])
         self._render_diff()
         if stopped:
@@ -423,10 +479,26 @@ class FolderSyncPage(tk.Frame):
             self.status_fn("目录比较完成", 1.0)
             self.log_fn(f"[比较] 完成，共 {len(self.diff_results)} 个文件", "ok")
 
+    def _set_controls_enabled(self, enabled: bool):
+        """统一开关所有操作按钮，避免忙碌态下仍能触发写操作。"""
+        state = tk.NORMAL if enabled else tk.DISABLED
+        for btn in (self.start_btn, self.compare_btn,
+                    self.copy_right_btn, self.copy_left_btn):
+            try:
+                btn.config(state=state)
+            except Exception:
+                pass
+        if enabled:
+            try:
+                self.pause_btn.config(state=tk.DISABLED, text="暂停")
+            except Exception:
+                pass
+
     def _render_diff(self):
         for iid in self.diff_tree.get_children():
             self.diff_tree.delete(iid)
         self.diff_row_data.clear()
+        self.side_marks.clear()
         status_labels = {
             "same": "相同", "different": "不同", "only_a": "仅 A", "only_b": "仅 B",
         }
@@ -444,31 +516,128 @@ class FolderSyncPage(tk.Frame):
             except OSError:
                 size_b = "—"
             iid = self.diff_tree.insert(
-                "", "end", values=(status_labels.get(status, status), rel_path, size_a, size_b),
+                "", "end",
+                values=("", status_labels.get(status, status), rel_path, "", size_a, size_b),
                 tags=("even" if visible % 2 else "odd",),
             )
             self.diff_row_data[iid] = item
+            self.side_marks[iid] = {"a": False, "b": False}
             visible += 1
         self.diff_count_lbl.config(text=f"显示 {visible} / {len(self.diff_results)} 项")
 
-    def _on_copy_diff(self, direction):
+    def _on_diff_click(self, event):
+        """点击 A / B 列头单元格切换该侧的勾选标记(类似 Beyond Compare)。"""
         if self.busy:
             return
-        jobs = []
-        dest_root = self.target_var.get().strip() if direction == "a_to_b" else self.source_var.get().strip()
-        if not os.path.isdir(dest_root):
-            self.log_fn("[复制] 目标文件夹无效", "warn")
+        region = self.diff_tree.identify_region(event.x, event.y)
+        if region != "cell":
             return
-        for iid in self.diff_tree.selection():
+        column = self.diff_tree.identify_column(event.x)
+        iid = self.diff_tree.identify_row(event.y)
+        if not iid or column not in ("#1", "#4"):
+            return
+        side = "a" if column == "#1" else "b"
+        item = self.diff_row_data.get(iid)
+        if not item:
+            return
+        rel_path, _status, path_a, path_b = item
+        # 该侧没有文件时不允许标记
+        source = path_a if side == "a" else path_b
+        if not source:
+            return
+        marks = self.side_marks.setdefault(iid, {"a": False, "b": False})
+        marks[side] = not marks[side]
+        self._update_mark_cells(iid)
+        self._report_marks()
+
+    def _update_mark_cells(self, iid):
+        marks = self.side_marks.get(iid, {"a": False, "b": False})
+        self.diff_tree.set(iid, "sel_a", "✓" if marks["a"] else "")
+        self.diff_tree.set(iid, "sel_b", "✓" if marks["b"] else "")
+
+    def _marked_rows(self, side):
+        """返回某一侧被标记的 (rel_path, source_path) 列表。"""
+        rows = []
+        for iid, marks in self.side_marks.items():
+            if not marks.get(side):
+                continue
             item = self.diff_row_data.get(iid)
             if not item:
                 continue
             rel_path, _status, path_a, path_b = item
-            source = path_a if direction == "a_to_b" else path_b
+            source = path_a if side == "a" else path_b
             if source:
+                rows.append((rel_path, source))
+        return rows
+
+    def _on_select_all_diff(self):
+        """选中当前可见的所有差异行。"""
+        children = self.diff_tree.get_children()
+        if not children:
+            return
+        self.diff_tree.selection_set(children)
+
+    def _mark_all_side(self, side: str):
+        """批量标记某一侧存在的所有文件。"""
+        for iid, item in self.diff_row_data.items():
+            _rel, _status, path_a, path_b = item
+            source = path_a if side == "a" else path_b
+            marks = self.side_marks.setdefault(iid, {"a": False, "b": False})
+            marks[side] = bool(source)
+            self._update_mark_cells(iid)
+        self._report_marks()
+
+    def _clear_marks(self):
+        for iid in list(self.side_marks):
+            self.side_marks[iid] = {"a": False, "b": False}
+            self._update_mark_cells(iid)
+        self._report_marks()
+
+    def _report_marks(self):
+        a_cnt = sum(1 for m in self.side_marks.values() if m.get("a"))
+        b_cnt = sum(1 for m in self.side_marks.values() if m.get("b"))
+        self.status_fn(f"已标记 {a_cnt} 个 A 侧 / {b_cnt} 个 B 侧文件")
+
+    def _on_copy_to_side(self, to_right: bool):
+        """把文件复制到右侧(B)或左侧(A)。
+
+        to_right=True  → 以 A 侧文件为源，复制到 B
+        to_right=False → 以 B 侧文件为源，复制到 A
+
+        选源顺序：① 双侧勾选标记（点 A/B 列头单元格打勾）优先；
+                  ② 没有标记时退回表格行选中（Ctrl/Shift 多选）。
+        """
+        if self.busy:
+            return
+        dir_a = self.source_var.get().strip()
+        dir_b = self.target_var.get().strip()
+        if not os.path.isdir(dir_a) or not os.path.isdir(dir_b):
+            self.log_fn("[复制] 请先选择两个有效文件夹", "warn")
+            return
+        dest_root = dir_b if to_right else dir_a
+        source_side = "a" if to_right else "b"
+
+        marked = self._marked_rows(source_side)
+        if marked:
+            sources = marked
+        else:
+            sources = []
+            for iid in self.diff_tree.selection():
+                item = self.diff_row_data.get(iid)
+                if not item:
+                    continue
+                rel_path, _status, path_a, path_b = item
+                source = path_a if source_side == "a" else path_b
+                if source:
+                    sources.append((rel_path, source))
+
+        jobs = []
+        for rel_path, source in sources:
+            if os.path.isfile(source):
                 jobs.append((source, os.path.join(dest_root, rel_path)))
         if not jobs:
-            self.log_fn("[复制] 所选行在该方向没有可复制的源文件", "warn")
+            side = "A 侧" if to_right else "B 侧"
+            self.log_fn(f"[复制] 所选行在{side}没有可复制的文件", "warn")
             return
         if any(os.path.exists(dest) for _src, dest in jobs):
             if not messagebox.askyesno(
@@ -477,10 +646,7 @@ class FolderSyncPage(tk.Frame):
                 return
 
         self.busy = True
-        self.start_btn.config(state=tk.DISABLED)
-        self.pause_btn.config(state=tk.DISABLED)
-        self.stop_btn.config(state=tk.DISABLED)
-        self.refresh_diff_btn.config(state=tk.DISABLED)
+        self._set_controls_enabled(False)
         self.status_fn(f"正在复制 {len(jobs)} 个文件...", 0.0)
         threading.Thread(target=self._copy_diff_worker, args=(jobs,), daemon=True).start()
 
@@ -496,13 +662,13 @@ class FolderSyncPage(tk.Frame):
 
     def _copy_diff_done(self, ok, fail):
         self.busy = False
-        self.start_btn.config(state=tk.NORMAL)
-        self.refresh_diff_btn.config(state=tk.NORMAL)
+        self._set_controls_enabled(True)
         self.log_fn(
             f"[复制] 完成: 成功 {ok} 个" + (f"，失败 {fail} 个" if fail else ""),
             "ok" if not fail else "warn",
         )
-        self._on_refresh_diff()
+        # 复制后差异状态自动同步：重新比较并刷新表格
+        self._run_compare()
 
     def _open_diff_location(self, event):
         iid = self.diff_tree.identify_row(event.y)
@@ -526,10 +692,8 @@ class FolderSyncPage(tk.Frame):
 
     def _on_done(self, ok):
         self.busy = False
-        self.start_btn.config(state=tk.NORMAL)
-        self.pause_btn.config(state=tk.DISABLED, text="暂停")
+        self._set_controls_enabled(True)
         self.stop_btn.config(state=tk.DISABLED)
-        self.refresh_diff_btn.config(state=tk.NORMAL)
         if ok:
             self.progress_bar["value"] = 100
             self.progress_lbl.config(text="同步完成")
