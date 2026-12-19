@@ -1706,6 +1706,22 @@ def test_cleaner_spec_excludes_test_modules(r):
     print("  PASS  cleaner.spec:excludes 含 tests / unittest / pytest 防污染")
 
 
+def test_cleaner_spec_no_uac_admin(r):
+    """通用版:cleaner.spec 不应强制提权(启动不再弹 UAC)。
+
+    强制提权是通用工具最招人烦的行为 —— 用户级清理根本不需要管理员权限。
+    高级档(组件存储 / 休眠 / 卷影)在运行时按 is_admin() 判断并提示。
+    """
+    spec_path = _CLEANER_SRC.parent / "cleaner.spec"
+    spec_src = spec_path.read_text(encoding="utf-8")
+
+    assert "uac_admin=False" in spec_src, \
+        "cleaner.spec 应设 uac_admin=False(启动不弹 UAC)"
+    assert "uac_admin=True" not in spec_src, \
+        "cleaner.spec 不应再强制提权"
+    print("  PASS  cleaner.spec:uac_admin=False,启动不弹 UAC")
+
+
 # ===================== main =====================
 
 def main():
@@ -1793,6 +1809,7 @@ def main():
     r.run("is_admin 双 API + main() 调用", lambda t: test_main_is_admin_called(r))
     r.run("cleaner.spec collect_data_files tkinter", lambda t: test_cleaner_spec_datas_collects_tkinter(r))
     r.run("cleaner.spec excludes tests/unittest/pytest", lambda t: test_cleaner_spec_excludes_test_modules(r))
+    r.run("cleaner.spec 不强制 UAC 提权", lambda t: test_cleaner_spec_no_uac_admin(r))
 
     r.section("status_lbl 修复(task-fix-status-lbl)")
     r.run("status_lbl 初始化", lambda t: test_status_lbl_initialized(r))

@@ -125,3 +125,39 @@
 ### 测试
 - `tests/test_machine_profile.py` 新增 4 项：盘符归一化、系统盘路径重映射、用户级路径不重映射、非系统盘跳过系统级命令项；GUI 冒烟断言改为「本机优化」分组。
 - 验证：`tests/test_all.py` 71 项通过；`tests/test_functional.py` 98 项通过；`tests/test_machine_profile.py` 28 项通过；八页界面冒烟通过。
+
+## 9. 去掉 UAC 提权 + 盘符切换联动 + 引擎 bug 修复（2026-12-19）
+
+### 去掉启动时的 UAC 弹窗
+- `cleaner.spec`：`uac_admin=True` → `False`。启动不再弹 UAC —— 用户级清理（临时文件 / 浏览器缓存 / 开发工具缓存）本来就不需要管理员权限，强制提权是通用工具最招人烦的行为。
+- `main()`：非管理员时的提示从「⚠ 无法访问系统目录」改为「ℹ 用户级清理可正常执行，高级系统操作需提权」，不再拦截 GUI 启动。
+- 清理流程补权限校验：非管理员勾选系统级操作时，**提前剔除并弹窗列名**（而不是让用户一路确认完才失败）。
+- 还原点失败的处理分支按权限区分：管理员 + 高级项失败 → 中止；非管理员 → 降级为警告，受保护文件按权限不足逐个跳过。
+- 设置页「运行状态」补充提权提示（`HintLabel`），侧边栏与设置页的权限文案同步改为「管理员（可执行高级系统操作）」/「普通权限（高级系统操作需提权）」。
+
+### 盘符切换联动（此前完全失效）
+- **根因**：`tk.OptionMenu` 不会触发 `<<OptionMenuVarChanged>>` 虚拟事件（实测只走 `StringVar` 的 write trace），所以 `self.drive_menu.bind("<<OptionMenuVarChanged>>", ...)` 从未执行过 —— 用户选盘后容量/已用/使用率/进度条全都不变。
+- 修复：改用 `self.drive_var.trace_add("write", ...)` 监听变量变化。
+- `_refresh_disk()` 补「磁盘不可读」分支：清空残留显示（总容量 / 已用可用 / 进度条 / 使用率），避免显示上一个盘的数字。
+- `_on_drive_changed()` 的日志文案修正（原来输出 `{drive}: 盘`）。
+
+### 引擎 bug 修复（复核时发现）
+| Bug | 影响 | 修复 |
+|---|---|---|
+| `expand_glob` 不展开环境变量 | **18 个清理项永远扫到 0 字节**（Gradle / JetBrains / Firefox / Windows Store / iconcache / winget 等）—— 父目录判断落在字面量 `%USERPROFILE%` 路径上 | 先 `expandvars` + `expanduser`，再逐段展开 |
+| `expand_glob` 只处理最后一段通配符 | 父目录本身带 `*` 的路径（`...\Microsoft.WindowsStore_*\LocalCache`）扫不到 | 改为逐段 glob，父目录带通配也能命中 |
+| `calculate_dir_size` 对单文件调 `iterdir()` | 单文件目标（`iconcache_*.db` / `setupapi.dev.log` / `MEMORY.DMP`）抛 `NotADirectoryError` 被吞掉，体积永远报 0 | 增加 `path.is_file()` 分支，直接返回 `stat().st_size` |
+
+> 修复前后实测对比：`icon_cache` 从 0 B / 0 文件 → 7,446,986 B / 16 文件；`inf_logs` 从 0 B → 6,124,960 B。
+
+### 并发与一致性
+- **扫描/清理期间锁死盘符选择**（`_set_drive_enabled`）。不锁有两个真实故障：
+  1. 扫描进行中切盘 → 扫描线程还在写旧盘结果，`_scan_done` 回来后把旧盘结果灌进新盘界面
+  2. 清理进行中切盘 → `Cleaner` 实例固化了旧盘，但回收站清空用界面上的新盘，盘符对不上
+- `_scan_done()` 增加一致性校验：扫描盘与当前盘不一致时直接丢弃结果并提示重新扫描（UI 锁只是尽力而为，这里是第二道防线）。
+- 扫描启动异常时也会恢复盘符选择，避免控件永久禁用。
+
+### 测试
+- `tests/test_all.py` 新增 1 项：`cleaner.spec` 必须为 `uac_admin=False`（防止回退成强制提权）。
+- `tests/test_machine_profile.py` 新增 7 项回归：含环境变量的通配路径能展开、多级通配路径能展开、单文件体积统计正确、单文件清理项报出真实体积、选盘后磁盘信息跟着变、不可读盘清空显示、扫描期间锁死盘符选择。
+- 验证：`tests/test_all.py` 72 项通过；`tests/test_functional.py` 98 项通过；`tests/test_machine_profile.py` 35 项通过；八页界面冒烟通过；打包后 exe 实测启动无 UAC、窗口标题正常、盘符切换联动正常。

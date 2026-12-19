@@ -380,7 +380,179 @@ def test_command_target_skipped_on_other_drive(tmp):
     assert r2.get("exists"), "系统盘应保留系统级命令项"
 
 
-# ====================== 8. 无头 CLI ======================
+# ====================== 8. 通配符与单文件体积 ======================
+
+def test_expand_glob_env_var(tmp):
+    """回归:%ENV% + 通配符 的路径必须能展开。
+
+    历史 bug:expand_glob 直接对 '%USERPROFILE%\\.gradle\\caches\\jars-*'
+    做 glob,父目录判断落在字面量路径上,永远 exists()==False,
+    导致 18 个清理项(含 Gradle / JetBrains / Firefox / Windows Store 等)
+    永远扫到 0 字节。
+    """
+    hits = cleaner.expand_glob(r"%TEMP%\\*.tmp")
+    assert hits, "含环境变量的通配路径应能展开出结果"
+    for h in hits:
+        assert "%" not in h, f"展开结果不应再含环境变量: {h}"
+
+    home = cleaner.expand_glob(r"%USERPROFILE%\\*")
+    assert home, "%USERPROFILE%\\* 应能展开出条目"
+
+
+def test_expand_glob_multi_level(tmp):
+    """回归:多级通配符(父目录本身也含 *)也要能展开。
+
+    历史 bug:expand_glob 只处理最后一段的通配符,
+    '%LOCALAPPDATA%\\Packages\\Microsoft.WindowsStore_*\\LocalCache'
+    这种父目录带通配的路径同样扫不到。
+    """
+    pkg_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "Packages"
+    if not pkg_dir.exists():
+        return
+    pattern = str(pkg_dir / "Microsoft.WindowsStore_*" / "LocalCache")
+    hits = cleaner.expand_glob(pattern)
+    assert isinstance(hits, list)
+    for h in hits:
+        assert Path(h).exists(), f"展开结果必须真实存在: {h}"
+
+
+def test_calculate_dir_size_single_file(tmp):
+    """回归:单文件目标的体积必须统计出来。
+
+    历史 bug:calculate_dir_size 对文件路径调用 iterdir(),
+    得到 NotADirectoryError,被外层 except 吞掉后返回 (0, 0),
+    导致 iconcache_*.db / setupapi.dev.log / MEMORY.DMP 这类
+    单文件清理项永远显示 0 字节。
+    """
+    f = tmp / "sample.bin"
+    f.write_bytes(b"x" * 4096)
+    size, count = cleaner.calculate_dir_size(f)
+    assert size == 4096, f"单文件体积应为 4096,实际 {size}"
+    assert count == 1, f"单文件计数应为 1,实际 {count}"
+
+
+def test_scan_files_target_reports_size(tmp):
+    """回归:files 类型清理项扫单文件时应报出真实体积。"""
+    f = tmp / "dump.log"
+    f.write_bytes(b"y" * 2048)
+    target = {
+        "id": "t", "name": "t", "desc": "", "level": "safe", "kind": "files",
+        "paths": [str(f)],
+    }
+    r = cleaner.Scanner().scan_target(target)
+    assert r["size"] == 2048, f"应扫出 2048 字节,实际 {r['size']}"
+    assert r["files"] == 1
+    assert r["exists"]
+
+
+# ====================== 9. 盘符切换联动（GUI） ======================
+
+def test_drive_switch_updates_disk_info(tmp):
+    """回归:选择其他盘后,磁盘容量/已用/使用率/进度条必须跟着变。
+
+    历史 bug:tk.OptionMenu 不触发 <<OptionMenuVarChanged>> 虚拟事件,
+    绑定它等于没绑 —— 用户选盘后界面数字纹丝不动。
+    这里通过真实点菜单的方式驱动,覆盖完整链路。
+    """
+    if not cleaner.TK_AVAILABLE:
+        return
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        tab = cleaner.CleanerTab(root, lambda *a, **kw: None, lambda *a, **kw: None)
+        tab.parent.pack(fill="both", expand=True)
+        root.update_idletasks()
+
+        drives = cleaner.list_drives()
+        assert len(drives) >= 1
+        system = cleaner._SYSTEM_DRIVE
+        other = next((d for d in drives if d != system), None)
+        if other is None:
+            return          # 只有一个盘,无法验证切换
+
+        # 模拟用户点菜单选 other
+        tab.drive_menu["menu"].invoke(drives.index(other))
+        root.update()
+
+        text = tab.disk_total_lbl.cget("text")
+        assert f"{other} 盘" in text, f"总容量标签应切到 {other} 盘,实际: {text}"
+        expect = cleaner.get_disk_usage(other)
+        got_pct = float(tab.disk_percent_lbl.cget("text")
+                        .replace("使用率:", "").replace("%", "").strip())
+        assert abs(got_pct - expect["percent"]) < 0.2, \
+            f"使用率应为 {expect['percent']},实际 {got_pct}"
+
+        # 切回系统盘
+        tab.drive_menu["menu"].invoke(drives.index(system))
+        root.update()
+        assert f"{system} 盘" in tab.disk_total_lbl.cget("text")
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_drive_unreadable_clears_display(tmp):
+    """回归:磁盘不可读时必须清空显示,不能残留上一个盘的数字。"""
+    if not cleaner.TK_AVAILABLE:
+        return
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        tab = cleaner.CleanerTab(root, lambda *a, **kw: None, lambda *a, **kw: None)
+        tab.parent.pack(fill="both", expand=True)
+        root.update_idletasks()
+
+        before = tab.disk_total_lbl.cget("text")
+        tab.drive_var.set("Z")
+        root.update()
+        after = tab.disk_total_lbl.cget("text")
+        assert "Z 盘" in after, f"应显示 Z 盘状态,实际: {after}"
+        assert before != after, "不应残留上一个盘的容量文本"
+        assert "-" in tab.disk_used_lbl.cget("text"), "已用/可用应清空"
+        assert "-" in tab.disk_percent_lbl.cget("text"), "使用率应清空"
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_drive_locked_during_scan(tmp):
+    """回归:扫描/清理期间必须锁死盘符选择。
+
+    不锁会有两个真实故障:
+      1) 扫描进行中切盘 → 旧盘结果灌进新盘界面
+      2) 清理进行中切盘 → Cleaner 固化的盘与界面显示的盘对不上
+    """
+    if not cleaner.TK_AVAILABLE:
+        return
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        tab = cleaner.CleanerTab(root, lambda *a, **kw: None, lambda *a, **kw: None)
+        tab.parent.pack(fill="both", expand=True)
+        root.update_idletasks()
+
+        tab._set_drive_enabled(False)
+        assert str(tab.drive_menu.cget("state")) == "disabled", "扫描期间应禁用盘符选择"
+        tab._set_drive_enabled(True)
+        assert str(tab.drive_menu.cget("state")) == "normal", "完成后应恢复盘符选择"
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+# ====================== 10. 无头 CLI ======================
 
 def test_headless_targets_by_level(tmp):
     """--level 选档。"""
@@ -511,6 +683,17 @@ def main():
     r.run("系统盘路径重映射到目标盘", test_remap_drive_path)
     r.run("用户级路径不重映射", test_remap_skips_env_paths)
     r.run("非系统盘跳过系统级命令项", test_command_target_skipped_on_other_drive)
+
+    r.section("通配符与单文件体积")
+    r.run("含环境变量的通配路径能展开", test_expand_glob_env_var)
+    r.run("多级通配路径能展开", test_expand_glob_multi_level)
+    r.run("单文件体积统计正确", test_calculate_dir_size_single_file)
+    r.run("单文件清理项报出真实体积", test_scan_files_target_reports_size)
+
+    r.section("盘符切换联动")
+    r.run("选盘后磁盘信息跟着变", test_drive_switch_updates_disk_info)
+    r.run("不可读盘清空显示", test_drive_unreadable_clears_display)
+    r.run("扫描期间锁死盘符选择", test_drive_locked_during_scan)
 
     r.section("无头 CLI")
     r.run("--level 选档", test_headless_targets_by_level)

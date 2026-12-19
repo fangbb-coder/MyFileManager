@@ -1635,16 +1635,44 @@ def expand_path(p: str, drive: str = None) -> Path:
 def expand_glob(path: str, drive: str = None) -> list:
     """把带通配符的路径展开成实际存在的路径列表。
 
-    drive 非空时先做盘符重映射,再在重映射后的父目录下按文件名匹配。
+    处理顺序很关键:
+      1. 盘符重映射(drive 非空时)—— 只对写死的系统盘绝对路径生效
+      2. 展开环境变量与用户目录 —— 必须先展开,否则 %USERPROFILE%\\... 的
+         父目录判断会落在字面量路径上,永远 exists() == False
+      3. 逐段展开通配符 —— 支持多级通配
+         (如 %LOCALAPPDATA%\\Packages\\Microsoft.WindowsStore_*\\LocalCache)
     """
     if "*" not in path and "?" not in path:
         return [path]
     raw = remap_drive_path(path, drive) if drive else path
-    parent = Path(raw).parent
-    pattern = Path(raw).name
-    if not parent.exists():
+    raw = os.path.expandvars(os.path.expanduser(raw))
+
+    parts = Path(raw).parts
+    if not parts:
         return []
-    return [str(m) for m in parent.glob(pattern)]
+    anchor = Path(parts[0])
+    rest = list(parts[1:])
+
+    # 收集当前所有候选前缀
+    candidates = [anchor]
+    for part in rest:
+        nxt = []
+        for base in candidates:
+            if any(ch in part for ch in "*?"):
+                if not base.exists():
+                    continue
+                try:
+                    nxt.extend(base.glob(part))
+                except (OSError, ValueError):
+                    continue
+            else:
+                nxt.append(base / part)
+        candidates = nxt
+        if not candidates:
+            return []
+
+    # 只保留真实存在的路径
+    return [str(c) for c in candidates if c.exists()]
 
 
 def human_size(num) -> str:
@@ -1838,6 +1866,15 @@ def calculate_dir_size(path: Path, max_depth: int = 6) -> tuple:
     count = 0
     if not path.exists():
         return 0, 0
+
+    # 单文件目标(例如 MEMORY.DMP、setupapi.dev.log、iconcache_*.db):
+    # iterdir() 对文件会抛 NotADirectoryError,必须单独处理,
+    # 否则这些清理项会一直报「0 字节」(看起来像扫到了却没东西可清)。
+    if path.is_file():
+        try:
+            return path.stat().st_size, 1
+        except OSError:
+            return 0, 0
 
     def _walk(p: Path, depth: int):
         nonlocal total, count
@@ -3820,7 +3857,11 @@ class CleanerTab:
             sel_row, self.drive_var, list_drives(), width=6,
         )
         self.drive_menu.pack(side=tk.LEFT)
-        self.drive_menu.bind("<<OptionMenuVarChanged>>", self._on_drive_changed)
+        # tk.OptionMenu 不会触发 <<OptionMenuVarChanged>> 虚拟事件(实测只走
+        # StringVar 的 write trace),所以用 trace 监听变量变化。
+        self._drive_trace = self.drive_var.trace_add(
+            "write", lambda *a: self._on_drive_changed()
+        )
         tk.Label(sel_row, text="系统级操作(组件存储/休眠/卷影)仅对系统盘生效",
                  font=("Microsoft YaHei UI", 8),
                  bg=WC.CARD, fg=WC.TEXT3, anchor="w").pack(side=tk.LEFT, padx=(10, 0))
@@ -3953,21 +3994,41 @@ class CleanerTab:
         """当前选中的目标磁盘(归一化为单字母)。"""
         return normalize_drive(self.drive_var.get())
 
-    def _on_drive_changed(self, _event=None):
+    def _set_drive_enabled(self, enabled: bool):
+        """扫描/清理期间锁死磁盘选择。
+
+        不锁会有两个真实故障:
+          1) 扫描进行中切盘 → 扫描线程还在写旧盘的结果,
+             _scan_done 回来后把旧盘结果灌进新盘的界面
+          2) 清理进行中切盘 → Cleaner 实例固化了旧盘,
+             但回收站清空用的是界面上的新盘,盘符对不上
+        """
+        state = tk.NORMAL if enabled else tk.DISABLED
+        try:
+            self.drive_menu.config(state=state)
+        except Exception:
+            pass
+
+    def _on_drive_changed(self, *_args):
         """切换目标磁盘:清空旧扫描结果,刷新磁盘信息。"""
         drive = self._selected_drive()
         if self.scan_results:
-            self.log(f"[磁盘] 目标切换为 {drive}: 盘,已清空上次扫描结果", "info")
+            self.log(f"[磁盘] 目标切换为 {drive} 盘,已清空上次扫描结果", "info")
             self.scan_results = {}
             self._refresh_list()
-            self._update_cleanable_summary()
+        self._update_cleanable_summary()
         self._refresh_disk()
 
     def _refresh_disk(self):
         drive = self._selected_drive()
         info = get_disk_usage(drive)
-        if info.get("error"):
-            self.disk_total_lbl.config(text=f"获取失败: {info['error']}")
+        if info.get("error") or not info.get("total"):
+            # 磁盘不可读(未就绪/无权限):清空显示,避免残留上一个盘的数字
+            self.disk_total_lbl.config(text=f"{drive} 盘: 不可用")
+            self.disk_used_lbl.config(text="已用 / 可用: -")
+            self.disk_bar["value"] = 0
+            self.disk_percent_lbl.config(text="使用率: -", fg=WC.TEXT3)
+            self.set_status(f"{drive} 盘不可用")
             return
         self.disk_total_lbl.config(text=f"{drive} 盘总容量: {human_size(info['total'])}")
         self.disk_used_lbl.config(text=f"已用 {human_size(info['used'])} / 可用 {human_size(info['free'])}")
@@ -4223,6 +4284,7 @@ class CleanerTab:
             self.scan_btn.config(state=tk.DISABLED)
             self.clean_btn.config(state=tk.DISABLED)
             self.cancel_btn.config(state=tk.NORMAL)
+            self._set_drive_enabled(False)
             self._refresh_disk()
             drive = self._selected_drive()
             self.set_status(f"扫描 {drive} 盘中...", 0)
@@ -4239,6 +4301,7 @@ class CleanerTab:
             self.scan_btn.config(state=tk.NORMAL)
             self.clean_btn.config(state=tk.NORMAL)
             self.cancel_btn.config(state=tk.DISABLED)
+            self._set_drive_enabled(True)
             self.log(f"启动扫描失败: {e}", "err")
             import traceback
             self.log(traceback.format_exc(), "err")
@@ -4254,11 +4317,25 @@ class CleanerTab:
             self.parent.after(0, self._scan_done)
 
     def _scan_done(self):
-        self.scan_results = self.scanner.results if self.scanner else {}
+        # 防御:扫描期间目标盘被改过(理论上已由 _set_drive_enabled 锁住,
+        # 但 UI 锁只是尽力而为),结果与当前盘不符时直接丢弃,别把旧盘结果
+        # 灌进新盘界面。
+        scanned_drive = getattr(self.scanner, "drive", None) if self.scanner else None
+        current = self._selected_drive()
+        if scanned_drive and normalize_drive(scanned_drive) != current:
+            self.log(
+                f"[磁盘] 扫描期间目标盘已从 {normalize_drive(scanned_drive)} 盘"
+                f"切换到 {current} 盘,本次扫描结果已丢弃,请重新扫描",
+                "warn",
+            )
+            self.scan_results = {}
+        else:
+            self.scan_results = self.scanner.results if self.scanner else {}
         self.busy = False
         self.scan_btn.config(state=tk.NORMAL)
         self.clean_btn.config(state=tk.NORMAL)
         self.cancel_btn.config(state=tk.DISABLED)
+        self._set_drive_enabled(True)
         self.set_status("扫描完成", 1.0)
         self._refresh_list()
         self._update_cleanable_summary()
@@ -4293,7 +4370,31 @@ class CleanerTab:
         caution = [t for t in selected_targets if t["level"] == Level.CAUTION]
         advanced = [t for t in selected_targets if t["level"] == Level.ADVANCED]
 
-        # 1) 第一道确认:列出包含的谨慎/高级项 + 总可清理体积
+        # 1.5) 非管理员时,系统级高级项无法执行 —— 提前剔除并明确告知。
+        #     exe 默认不再强制提权(启动不弹 UAC),所以这一步必须做,
+        #     否则用户会一路确认到执行才失败,白等一场。
+        if advanced and not is_admin():
+            blocked = [t for t in advanced if _target_is_system_only(t)]
+            if blocked:
+                names = "、".join(t["name"] for t in blocked[:3])
+                more = f"等 {len(blocked)} 个" if len(blocked) > 3 else ""
+                self.log(
+                    f"[权限] 当前非管理员,已跳过 {len(blocked)} 个系统级操作: {names}{more}",
+                    "warn",
+                )
+                messagebox.showwarning(
+                    "需要管理员权限",
+                    f"以下系统级操作需要管理员权限,本次将跳过:\n\n"
+                    f"{names}{more}\n\n"
+                    f"如需执行,请右键 exe 选择「以管理员身份运行」后重试。\n"
+                    f"（其余用户级清理项不受影响。）",
+                )
+                advanced = [t for t in advanced if not _target_is_system_only(t)]
+                selected_targets = [t for t in selected_targets
+                                    if not _target_is_system_only(t)]
+                selected = [t["id"] for t in selected_targets]
+
+        # 2) 第一道确认:列出包含的谨慎/高级项 + 总可清理体积
         total_freed = sum(self.scan_results.get(t["id"], {}).get("size", 0)
                           for t in selected_targets)
         msg = f"将清理 {len(selected)} 个项目,预计可释放 {human_size(total_freed)}。\n\n"
@@ -4333,21 +4434,31 @@ class CleanerTab:
             if create_restore_point():
                 self.log("  -> 还原点已创建", "ok")
             else:
-                if advanced:
-                    # 高级项 + 还原点失败 → 不允许继续
+                if advanced and is_admin():
+                    # 管理员 + 高级项 + 还原点失败 → 不允许继续
                     self.log("  -> ✗ 还原点创建失败,高级操作中止", "err")
                     messagebox.showerror(
                         "无法继续",
                         "高级项清理前必须先创建还原点,但还原点创建失败。\n"
-                        "可能原因:未以管理员身份运行,或系统保护已关闭。",
+                        "可能原因:系统保护已关闭。",
                     )
                     return
-                self.log("  -> 还原点创建失败(继续清理)", "warn")
+                if advanced:
+                    # 非管理员:创建不了还原点,但文件类高级项仍可尝试
+                    # (权限不足的条目会被逐个记为失败,不会中断整体流程)。
+                    self.log(
+                        "  -> ⚠ 还原点创建失败(当前非管理员权限无法创建);"
+                        "高级项中的受保护文件将因权限不足被跳过",
+                        "warn",
+                    )
+                else:
+                    self.log("  -> 还原点创建失败(继续清理)", "warn")
 
         self.busy = True
         self.scan_btn.config(state=tk.DISABLED)
         self.clean_btn.config(state=tk.DISABLED)
         self.cancel_btn.config(state=tk.NORMAL)
+        self._set_drive_enabled(False)
         self.cleaner = Cleaner(
             log_callback=lambda *a, **kw: self.log(a[0] if a else ""),
             progress_callback=lambda *a, **kw: self.set_status(
@@ -4480,6 +4591,7 @@ class CleanerTab:
         self.scan_btn.config(state=tk.NORMAL)
         self.clean_btn.config(state=tk.NORMAL)
         self.cancel_btn.config(state=tk.DISABLED)
+        self._set_drive_enabled(True)
         self.set_status("清理完成", 1.0)
         self.scan_results = {}
         self._refresh_list()
@@ -6069,9 +6181,12 @@ def main():
         sys.exit(rc)
 
     if not is_admin():
+        # 不再强制提权(exe 的 uac_admin=False),普通权限也能清理全部用户级缓存。
+        # 这里只提示高级档受限,不再拦截 GUI 启动。
         print("=" * 60)
-        print("  ⚠ 当前不是管理员权限,部分系统目录无法访问")
-        print("  请右键 [运行.bat] -> [以管理员身份运行]")
+        print("  ℹ 当前不是管理员权限")
+        print("  用户级清理(临时文件 / 浏览器缓存 / 开发工具缓存)可正常执行")
+        print("  高级系统操作(组件存储 / 关闭休眠 / 卷影副本)需右键「以管理员身份运行」")
         print("=" * 60)
         if "--cli" in sys.argv:
             # 双保险:即使显式 --cli,无 stdin 时也不调用 input()

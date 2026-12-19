@@ -53,10 +53,17 @@ class SettingsPage(tk.Frame):
         admin = core.is_admin()
         self._info_row(
             info_card.body, "权限",
-            "管理员（可清理系统级目录）" if admin else "普通权限（仅用户级清理）",
+            "管理员（可执行高级系统操作）" if admin else "普通权限（高级系统操作需提权）",
             WC.SUCCESS if admin else WC.ORANGE,
         )
         self._info_row(info_card.body, "版本", f"{core.APP_NAME} V{core.APP_VERSION}", WC.TEXT)
+        if not admin:
+            HintLabel(
+                info_card.body, self.core,
+                "提示：普通权限已可清理全部用户级缓存；如需清理 WinSxS 组件存储、"
+                "关闭休眠、删除卷影副本等系统级项目，请右键 exe 选择「以管理员身份运行」。",
+                bg=WC.CARD,
+            ).pack(fill=tk.X, pady=(tokens.XS, 0))
 
         # ---- 安全与保护 ----
         SectionTitle(right, core, "安全与保护").pack(fill=tk.X)

@@ -10,7 +10,7 @@
 #   - name='文件管理大师V1.0' : 集成版 exe 文件名
 #   - onefile=True        : 单文件发布,便于用户分发
 #   - noconsole=True      : GUI 程序,不显示控制台窗口
-#   - uac_admin=True      : 申请管理员权限(清理系统目录必需)
+#   - uac_admin=False     : 不强制提权(2026-12-19 起),启动不再弹 UAC
 #   - icon='app.ico'      : 应用图标
 #   - datas=[]            : 无外部资源(所有路径都来自 Windows 系统)
 #   - hiddenimports=[...] : 函数内动态 import,AST 分析不到,必须显式列出
@@ -23,6 +23,8 @@
 #                excludes=['tests','unittest','pytest'] 防止测试代码污染 exe 名空间
 #   2026-10-22  v4.0.0 本机档案: 加 machine_profile 隐藏导入(本机保护名单/专属清理项),
 #                否则 exe 会退化成通用模式、丢掉全部本机规则
+#   2026-12-19  v1.0 通用版: uac_admin 改为 False(启动不再弹 UAC);
+#                高级档系统操作改为运行时按 is_admin() 判断并提示
 # =============================================================================
 
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files
@@ -112,8 +114,12 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    # [UAC] Windows 专属: 申请管理员权限
-    uac_admin=True,
+    # [UAC] 不再强制管理员权限。
+    # 用户级清理(临时文件、浏览器缓存、开发工具缓存)不需要提权;
+    # 只有 advanced 档(WinSxS 组件存储 / 关闭休眠 / 卷影副本)需要,
+    # 那部分在运行时按 is_admin() 判断并给出明确提示。
+    # 强制提权会让每次启动都弹 UAC,是通用工具最招人烦的行为。
+    uac_admin=False,
     uac_uiaccess=False,
     # [ICON] 应用图标
     icon='app.ico',
