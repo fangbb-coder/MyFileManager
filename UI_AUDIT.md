@@ -1,4 +1,4 @@
-# UI_AUDIT — 绿色垃圾文件清理器
+# UI_AUDIT — 文件管理大师 V1.0
 
 > 阶段 1 产物：只读分析，未修改任何业务逻辑。
 > 分析对象：`cleaner.py`（v4.0.0，5600+ 行单文件）+ `machine_profile.py`

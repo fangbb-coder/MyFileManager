@@ -13,7 +13,9 @@ from ui.components.log_panel import LogDrawer
 from ui.components.progress import TaskProgress
 from ui.components.sidebar import Sidebar
 from ui.pages.duplicate_files import DuplicateFilesPage
+from ui.pages.find_same import FindSamePage
 from ui.pages.folder_size import FolderSizePage
+from ui.pages.folder_sync import FolderSyncPage
 from ui.pages.junk_files import JunkFilesPage
 from ui.pages.large_files import LargeFilesPage
 from ui.pages.overview import OverviewPage
@@ -28,6 +30,8 @@ NAV_ITEMS = [
     ("large", "大文件"),
     ("folder", "文件夹大小"),
     ("duplicate", "重复文件"),
+    ("sync", "文件夹同步"),
+    ("same", "相同文件比对"),
     ("settings", "设置"),
 ]
 
@@ -37,6 +41,8 @@ PAGE_META = {
     "large": ("大文件", "按体积与类型筛选大文件"),
     "folder": ("文件夹大小", "查看目录占用排行"),
     "duplicate": ("重复文件", "三级哈希校验重复内容"),
+    "sync": ("文件夹同步", "单向 / 双向同步两个文件夹"),
+    "same": ("相同文件比对", "按内容查找两个文件夹中的相同文件"),
     "settings": ("设置", "外观、权限与保护规则"),
 }
 
@@ -51,7 +57,7 @@ class MainWindow:
         self._load_theme()
 
         self.root = tk.Tk()
-        self.root.title(f"{core.APP_NAME} v{core.APP_VERSION}")
+        self.root.title(f"{core.APP_NAME} V{core.APP_VERSION}")
         self.root.geometry("1180x800")
         self.root.minsize(1040, 700)
         self.root.configure(bg=core.WC.BG)
@@ -138,6 +144,10 @@ class MainWindow:
             page = FolderSizePage(self.content, core, self.log, self.set_status)
         elif key == "duplicate":
             page = DuplicateFilesPage(self.content, core, self.log, self.set_status)
+        elif key == "sync":
+            page = FolderSyncPage(self.content, core, self.log, self.set_status)
+        elif key == "same":
+            page = FindSamePage(self.content, core, self.log, self.set_status)
         else:
             page = SettingsPage(self.content, core, self.toggle_theme)
 

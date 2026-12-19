@@ -7,7 +7,7 @@
 # 由 build.bat 调用,通常不需要手动运行
 #
 # 设计要点:
-#   - name='C_Cleaner'    : 保持 exe 文件名不变,避免用户路径/快捷方式失效
+#   - name='文件管理大师V1.0' : 集成版 exe 文件名
 #   - onefile=True        : 单文件发布,便于用户分发
 #   - noconsole=True      : GUI 程序,不显示控制台窗口
 #   - uac_admin=True      : 申请管理员权限(清理系统目录必需)
@@ -62,6 +62,8 @@ hiddenimports = [
     'concurrent.futures',
     # ---- v4.0.0 本机档案 ----
     'machine_profile',            # 本机保护名单 / 本机专属清理项 / 缓存发现规则
+    'file_sync',                  # 文件夹同步 / 目录比较 / 跨目录相同文件比对
+    'fm_utils',                   # 文件信息 / 哈希 / 复制 / 忽略规则
     # ---- 新版 UI 包(ui.app 在 main() 内动态导入,静态分析不到) ----
     *collect_submodules('ui'),
 ]
@@ -97,7 +99,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='C_Cleaner',           # 保持 exe 文件名不变
+    name='文件管理大师V1.0',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

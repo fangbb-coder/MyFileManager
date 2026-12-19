@@ -47,6 +47,30 @@ class MetricCard(Card):
             self.value_lbl.config(fg=color)
 
 
+class HintLabel(tk.Label):
+    """说明文字：灰色小字，随宽度自动换行，避免长文被截断。"""
+
+    def __init__(self, parent, core, text, **kwargs):
+        WC = core.WC
+        kwargs.setdefault("font", tokens.FONT_SMALL)
+        kwargs.setdefault("bg", WC.BG)
+        kwargs.setdefault("fg", WC.TEXT3)
+        kwargs.setdefault("anchor", "w")
+        kwargs.setdefault("justify", tk.LEFT)
+        kwargs.setdefault("wraplength", 760)
+        super().__init__(parent, text=text, **kwargs)
+        self.bind("<Configure>", self._on_resize)
+
+    def _on_resize(self, event):
+        width = max(200, event.width - 4)
+        try:
+            current = int(float(self.cget("wraplength")))
+        except (TypeError, ValueError):
+            current = 0
+        if current != width:
+            self.configure(wraplength=width)
+
+
 class SectionTitle(tk.Frame):
     """分区标题：左标题 + 右侧可选操作区。"""
 

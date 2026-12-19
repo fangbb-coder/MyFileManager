@@ -399,12 +399,12 @@ check("CleanerTab._on_whitelist 只定义一次", len(methods) == 1)
 
 
 # ===================== APP_NAME / 路径 / UI 文案断言 =====================
-section("APP_NAME / 路径 / UI 文案(v3.3.0)")
+section("APP_NAME / 路径 / UI 文案（文件管理大师 V1.0）")
 
 from cleaner import APP_NAME, APP_VERSION
 
-check("APP_NAME 改名 = 绿色垃圾文件清理器", APP_NAME == "绿色垃圾文件清理器")
-check("APP_VERSION = 3.3.0", APP_VERSION == "3.3.0")
+check("APP_NAME 改名 = 文件管理大师", APP_NAME == "文件管理大师")
+check("APP_VERSION = 1.0", APP_VERSION == "1.0")
 check("旧名 'C盘清理工具' 不再出现", "C盘清理工具" not in APP_NAME)
 
 # 路径迁移: %APPDATA%\GreenCleaner
@@ -415,7 +415,7 @@ check("_APP_DIR 是 GreenCleaner",
       detail=f"got {app_dir}")
 
 # 默认还原点描述符使用新 APP_NAME
-default_desc = "绿色垃圾文件清理器-清理前备份"
+default_desc = "文件管理大师-清理前备份"
 import inspect
 sig = inspect.signature(cleaner.create_restore_point)
 desc_param = sig.parameters["description"].default
@@ -446,9 +446,9 @@ for bad_id in ["", "rm_rf", "../etc/passwd", "powershell", "calc", "shutdown",
     check(f"非法 id {bad_id!r} 被拒绝",
           res is None, detail=f"got {res!r}")
 
-# AllowedCommand.all() 返回的 id 集合是冻结的(测试时只有 2 个)
+# AllowedCommand.all() 返回的 id 集合是冻结的(当前 5 项)
 table = AllowedCommand.all()
-check("AllowedCommand 表有 2 项", len(table) == 2,
+check("AllowedCommand 表有 5 项", len(table) == 5,
       detail=f"got {len(table)}: {list(table.keys())}")
 
 

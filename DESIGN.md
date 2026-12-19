@@ -1,4 +1,4 @@
-# DESIGN — 绿色垃圾文件清理器 UI 设计系统
+# DESIGN — 文件管理大师 V1.0 UI 设计系统
 
 > 风格：Clean Professional Light Desktop UI
 > 框架约束：Tkinter + ttk（保留现有框架，不引入 CustomTkinter / PyQt / ttkbootstrap）

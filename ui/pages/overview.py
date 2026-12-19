@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from ui.components.buttons import make_button
-from ui.components.cards import Card, MetricCard, SectionTitle
+from ui.components.cards import Card, HintLabel, MetricCard, SectionTitle
 from ui.theme import tokens
 
 
@@ -49,15 +49,15 @@ class OverviewPage(tk.Frame):
         ).pack(side=tk.RIGHT, padx=(0, tokens.SM))
 
         self.disk_card = Card(self, core, padding=tokens.SM)
-        self.disk_card.pack(fill=tk.BOTH, expand=True)
         self.rows_host = tk.Frame(self.disk_card.body, bg=WC.CARD)
         self.rows_host.pack(fill=tk.BOTH, expand=True)
 
-        hint = tk.Label(
-            self, text="清理前请确认勾选项；删除默认移入回收站，可恢复。",
-            font=tokens.FONT_SMALL, bg=WC.BG, fg=WC.TEXT3, anchor="w",
+        hint = HintLabel(
+            self, core, "清理前请确认勾选项；删除默认移入回收站，可恢复。",
         )
-        hint.pack(fill=tk.X, pady=(tokens.SM, 0))
+        hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.SM, 0))
+
+        self.disk_card.pack(fill=tk.BOTH, expand=True)
 
         self.refresh()
 

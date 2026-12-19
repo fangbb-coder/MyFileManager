@@ -472,17 +472,16 @@ def test_clean_targets_new_items(r):
 # ===================== 版本/元数据 =====================
 
 def test_version(r):
-    assert APP_NAME == "绿色垃圾文件清理器"
-    assert APP_VERSION.startswith("4."), \
-        f"v4.0.0 起加入本机档案,版本号应为 4.x,实际 {APP_VERSION}"
-    print(f"  PASS  {APP_NAME} v{APP_VERSION}")
+    assert APP_NAME == "文件管理大师"
+    assert APP_VERSION == "1.0", f"集成版版本号应为 1.0,实际 {APP_VERSION}"
+    print(f"  PASS  {APP_NAME} V{APP_VERSION}")
 
 
 # ===================== 本轮 P0 / 改名 / dataclass 测试 =====================
 
 def test_app_name_renamed(r):
-    """改名:APP_NAME 应为「绿色垃圾文件清理器」,旧名不再出现。"""
-    assert APP_NAME == "绿色垃圾文件清理器"
+    """改名:APP_NAME 应为「文件管理大师」,旧名不再出现。"""
+    assert APP_NAME == "文件管理大师"
     assert "C盘清理工具" not in APP_NAME
     print(f"  PASS  APP_NAME = {APP_NAME}")
 
@@ -1262,39 +1261,24 @@ def test_ui_progress_bars_dual_purpose(r):
 
 
 def test_ui_log_text_height_and_wrap(r):
-    """UI 调整:日志区 height ≥ 20、wrap == tk.WORD、Consolas 字体。
+    """新版日志抽屉默认收起，展开后为 6 行，按词换行并使用等宽字体。"""
+    log_panel_path = Path(__file__).parent.parent / "ui" / "components" / "log_panel.py"
+    src = log_panel_path.read_text(encoding="utf-8")
 
-    log_text 是 ScrolledText,带 insertbackground(LOG_FG),state 初始 DISABLED。
-    """
-    src = _read_cleaner_src()
+    m = re.search(r"self\.text\s*=\s*scrolledtext\.ScrolledText\s*\(", src)
+    assert m is not None, "日志抽屉应使用 ScrolledText"
+    window = src[m.end():m.end() + 600]
 
-    # log_text = scrolledtext.ScrolledText(...)
-    # 注意:font=("Consolas", 9) 内有右括号,不能用 [^)]+ 简单截取
-    # 改为:定位起始位置,取后续 600 字符窗口(覆盖整个多行调用)
-    m = re.search(r"self\.log_text\s*=\s*scrolledtext\.ScrolledText\s*\(", src)
-    assert m is not None, "log_text 应是 scrolledtext.ScrolledText 实例"
-    start = m.end()
-    window = src[start:start + 600]  # 涵盖多行参数
-
-    # height ≥ 20
     hm = re.search(r"height\s*=\s*(\d+)", window)
-    assert hm is not None, f"log_text 应有 height 参数,window={window[:200]!r}"
+    assert hm is not None, "日志区应有明确高度"
     height = int(hm.group(1))
-    assert height >= 20, f"log_text height 应 ≥ 20,实际 {height}"
+    assert 4 <= height <= 8, f"展开后的日志区应为紧凑高度，实际 {height}"
+    assert "wrap=tk.WORD" in window, "日志应按词换行"
+    assert "tokens.FONT_LOG" in window, "日志应使用统一等宽字体令牌"
+    tokens_src = (Path(__file__).parent.parent / "ui" / "theme" / "tokens.py").read_text(encoding="utf-8")
+    assert 'FONT_MONO = "Consolas"' in tokens_src, "日志字体应为 Consolas"
 
-    # wrap == tk.WORD
-    assert "wrap=tk.WORD" in window, (
-        f"log_text wrap 应为 tk.WORD,window 前 200 字符={window[:200]!r}"
-    )
-
-    # font 应含 Consolas(等宽字体,适合日志)
-    assert "Consolas" in window, (
-        f"log_text font 应为 Consolas 等宽,window 前 200 字符={window[:200]!r}"
-    )
-
-    print(
-        f"  PASS  UI 调整:log_text height={height} ≥ 20, wrap=tk.WORD, font=Consolas"
-    )
+    print(f"  PASS  新版日志抽屉: height={height}, wrap=tk.WORD, font=Consolas")
 
 
 def test_ui_main_window_geometry(r):
@@ -1420,40 +1404,18 @@ def test_cli_run_cli_handles_no_stdin(r):
 
 
 def test_responsive_layout_root_grid_weights(r):
-    """响应式布局:root grid 4 行权重 0/0/3/1,主列 weight=1。
+    """新版侧边栏骨架：固定侧栏 + 自适应主区，最小尺寸 1040×700。"""
+    app_path = Path(__file__).parent.parent / "ui" / "app.py"
+    src = app_path.read_text(encoding="utf-8")
 
-    - row=0 标题栏(固定)
-    - row=1 顶部 task_progress(固定)
-    - row=2 Notebook 主伸缩区(weight=3,占比 60%)
-    - row=3 底部 log_panel 辅助伸缩(weight=1,占比 20% 配合 4:1 黄金比)
-    """
-    src = _read_cleaner_src()
+    assert 'self.root.minsize(1040, 700)' in src, "主窗口最小尺寸应为 1040×700"
+    assert "self.root.columnconfigure(0, weight=0)" in src, "侧边栏列应固定宽度"
+    assert "self.root.columnconfigure(1, weight=1)" in src, "主内容列应横向伸缩"
+    assert "self.root.rowconfigure(0, weight=1)" in src, "主内容行应纵向伸缩"
+    assert "main.rowconfigure(1, weight=1)" in src, "页面容器应占据剩余高度"
+    assert "main.columnconfigure(0, weight=1)" in src, "主区域应横向伸缩"
 
-    # minsize(1000, 680) 必须保持
-    assert "self.root.minsize(1000, 680)" in src, (
-        "minsize 应保持 (1000, 680)"
-    )
-
-    # 主列 weight=1(横向伸缩)
-    assert "self.root.columnconfigure(0, weight=1)" in src, (
-        "root columnconfigure(0, weight=1) 应存在(横向伸缩)"
-    )
-
-    # 4 行权重必须严格匹配 [0, 0, 3, 1]
-    expected_weights = {
-        0: 0,  # 标题栏固定
-        1: 0,  # task_progress 固定
-        2: 3,  # Notebook 主伸缩区
-        3: 1,  # log_panel 辅助伸缩
-    }
-    for row, weight in expected_weights.items():
-        pattern = f"self.root.rowconfigure({row}, weight={weight})"
-        assert pattern in src, f"{pattern} 应存在"
-
-    print(
-        "  PASS  响应式布局:root grid weights=[0,0,3,1], "
-        "column weight=1, minsize=(1000,680)"
-    )
+    print("  PASS  新版响应式骨架: sidebar=0, main column=1, row=1, minsize=(1040,700)")
 
 
 def test_responsive_layout_sticky_nsew_and_ew(r):

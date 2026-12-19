@@ -98,7 +98,14 @@ def recolor_tree(widget, color_map, _depth=0):
                     snapshot[opt] = current
             updates = {}
             for opt, current in snapshot.items():
-                new_val = color_map.get(current.lower())
+                # 主按钮/危险按钮的白色文字不能随卡片背景映射，
+                # 否则深色主题下会变成深色文字而失去对比度。
+                preserve_button_text = (
+                    isinstance(widget, tk.Button)
+                    and opt in ("fg", "foreground", "activeforeground")
+                    and current.lower() in ("#fff", "#ffffff", "white")
+                )
+                new_val = None if preserve_button_text else color_map.get(current.lower())
                 if new_val:
                     updates[opt] = new_val
             if updates:

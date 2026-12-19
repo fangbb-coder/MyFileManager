@@ -60,3 +60,31 @@
   - 文件夹大小扫描完成，50 行结果
   - 重复文件扫描完成，4 行结果
 - 打包：`dist/C_Cleaner.exe` 由 PyInstaller 重新生成，桌面快捷方式 `C盘清理工具.lnk` 指向该 exe。
+
+## 6. V1.0 集成 MyFileManager 与改名（2026-12-19）
+
+### 改名
+- `APP_NAME = "文件管理大师"`，`APP_VERSION = "1.0"`；窗口标题、侧边栏、设置页、CLI、确认弹窗统一显示 `V1.0`。
+- 构建产物改为 `dist/文件管理大师V1.0.exe`；`cleaner.spec`、`build.bat`、`打包.bat`、`运行.bat` 同步更新。
+- 桌面快捷方式改为 `文件管理大师V1.0.lnk`。
+
+### 功能合并
+| MyFileManager 功能 | 处理方式 |
+|---|---|
+| 文件夹同步（单向 A→B / B→A、双向、忽略规则、暂停/继续/停止） | 新增 `ui/pages/folder_sync.py` + `file_sync.py`，并加入目录差异比较、按行复制、双侧打开 |
+| 相同文件比对（跨文件夹按内容查找） | 新增 `ui/pages/find_same.py`，复用 `SyncEngine.find_same_files`；补哈希函数导入与进度通知 |
+| 重复文件查找 | 合并复用现有 `DuplicateTab`，不重复实现 |
+| 大文件扫描 | 复用 `BigFilesTab`，右键新增批量复制、移动、移入回收站 |
+| 文件夹大小分析 | 复用 `FolderSizeTab`，右键新增批量复制、移动、移入回收站 |
+| 批量复制/移动/删除 | 大文件与文件夹大小页统一支持，复制/移动后台线程执行并自动避免重名覆盖；删除进回收站 |
+
+### 安全与边界
+- 同步删除改为逐文件/空目录处理，支持注入删除回调；界面层回调固定走回收站，失败不回退永久删除。
+- 同步删除遇到忽略文件、未扫描到的新文件或非空目录时保留目录，不递归清空。
+- 文件夹批量移动/复制拒绝把目录移动到自身或其子目录；相同文件页默认确认后才删除，并支持单侧删除。
+- 大文件页与文件夹大小页批量删除后，仅移除已成功进入回收站的条目。
+
+### 文件变更
+- 新增：`fm_utils.py`、`file_sync.py`、`ui/pages/folder_sync.py`、`ui/pages/find_same.py`
+- 修改：`cleaner.py`、`ui/app.py`、`ui/components/sidebar.py`、`ui/pages/settings.py`、`cleaner.spec`、`build.bat`、`打包.bat`、`运行.bat`、测试与文档
+- 验证：`tests/test_all.py` 71 项通过；`tests/test_functional.py` 98 项通过；八页界面冒烟（含同步、差异复制、相同文件比对及批量操作）通过。

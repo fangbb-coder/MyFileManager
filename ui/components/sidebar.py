@@ -24,11 +24,11 @@ class Sidebar(tk.Frame):
         brand = tk.Frame(inner, bg=WC.CARD)
         brand.pack(fill=tk.X, padx=tokens.LG, pady=(tokens.XL, tokens.SM))
         tk.Label(
-            brand, text="磁盘清理", font=tokens.FONT_PAGE,
+            brand, text="文件管理大师", font=(tokens.FONT_FAMILY, 14, "bold"),
             bg=WC.CARD, fg=WC.TEXT, anchor="w",
         ).pack(fill=tk.X)
         tk.Label(
-            brand, text=f"v{core.APP_VERSION}", font=tokens.FONT_SMALL,
+            brand, text=f"V{core.APP_VERSION}", font=tokens.FONT_SMALL,
             bg=WC.CARD, fg=WC.TEXT3, anchor="w",
         ).pack(fill=tk.X)
 

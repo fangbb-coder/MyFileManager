@@ -55,17 +55,23 @@ def apply_ttk_styles(core):
         )
         style.configure(
             "WC.TCombobox",
-            fieldbackground=WC.CARD,
+            fieldbackground=WC.ENTRY_BG,
             background=WC.CARD,
             foreground=WC.TEXT,
             arrowcolor=WC.TEXT2,
+            bordercolor=WC.BORDER,
+            lightcolor=WC.CARD,
+            darkcolor=WC.CARD,
             borderwidth=1,
-            relief="solid",
+            relief="flat",
+            padding=(8, 5),
         )
         style.map(
             "WC.TCombobox",
-            fieldbackground=[("readonly", WC.CARD)],
-            selectbackground=[("readonly", WC.CARD)],
+            fieldbackground=[("readonly", WC.ENTRY_BG)],
+            selectbackground=[("readonly", WC.ENTRY_BG)],
+            selectforeground=[("readonly", WC.TEXT)],
+            bordercolor=[("focus", WC.GREEN)],
         )
     except Exception:
         pass

@@ -100,8 +100,8 @@ if _mp is None:
 
 # ====================== 全局常量 ======================
 
-APP_NAME = "绿色垃圾文件清理器"
-APP_VERSION = "4.0.0"
+APP_NAME = "文件管理大师"
+APP_VERSION = "1.0"
 
 # ====================== 日志系统 ======================
 # 日志写入 %APPDATA%\GreenCleaner\green_cleaner.log
@@ -1783,7 +1783,7 @@ def calculate_dir_size(path: Path, max_depth: int = 6) -> tuple:
     return total, count
 
 
-def create_restore_point(description: str = "绿色垃圾文件清理器-清理前备份") -> bool:
+def create_restore_point(description: str = "文件管理大师-清理前备份") -> bool:
     """创建 Windows 系统还原点。
 
     安全说明(P0):
@@ -3419,17 +3419,23 @@ def make_styled_styles():
     # Combobox
     style.configure(
         "WC.TCombobox",
-        fieldbackground=WC.CARD,
+        fieldbackground=WC.ENTRY_BG,
         background=WC.CARD,
         foreground=WC.TEXT,
         arrowcolor=WC.TEXT2,
+        bordercolor=WC.BORDER,
+        lightcolor=WC.CARD,
+        darkcolor=WC.CARD,
         borderwidth=1,
-        relief="solid",
+        relief="flat",
+        padding=(8, 5),
     )
     style.map(
         "WC.TCombobox",
-        fieldbackground=[("readonly", WC.CARD)],
-        selectbackground=[("readonly", WC.CARD)],
+        fieldbackground=[("readonly", WC.ENTRY_BG)],
+        selectbackground=[("readonly", WC.ENTRY_BG)],
+        selectforeground=[("readonly", WC.TEXT)],
+        bordercolor=[("focus", WC.GREEN)],
     )
 
 
@@ -3446,19 +3452,38 @@ def wechat_optionmenu(parent, variable, values, width=8, **kw):
     om.config(
         bg=WC.CARD, fg=WC.TEXT,
         activebackground=WC.GREEN_LIGHT, activeforeground=WC.TEXT,
-        highlightthickness=0, relief="solid", bd=1,
+        highlightthickness=1, highlightbackground=WC.BORDER, highlightcolor=WC.GREEN,
+        relief="flat", bd=0,
         font=("Microsoft YaHei UI", 10),
         indicatoron=False,  # 去掉右侧默认的下拉箭头
         width=width,
+        padx=6, pady=4,
         cursor="hand2",
     )
     om["menu"].config(
         bg=WC.CARD, fg=WC.TEXT,
         activebackground=WC.GREEN_LIGHT, activeforeground=WC.TEXT,
         font=("Microsoft YaHei UI", 10),
-        relief="flat", bd=1,
+        relief="flat", bd=0,
     )
     return om
+
+
+def flat_entry(parent, textvariable=None, font=None, **kw):
+    """统一输入框样式:1px 浅色边框 + 焦点主色描边。"""
+    return tk.Entry(
+        parent,
+        textvariable=textvariable,
+        font=font or ("Microsoft YaHei UI", 10),
+        bg=WC.ENTRY_BG, fg=WC.TEXT,
+        insertbackground=WC.TEXT,
+        selectbackground=WC.SEL_BG, selectforeground=WC.TEXT,
+        relief="flat", bd=0,
+        highlightthickness=1,
+        highlightbackground=WC.BORDER,
+        highlightcolor=WC.GREEN,
+        **kw,
+    )
 
 class Card(tk.Frame):
     """微信风格卡片:白底 + 浅边框 + 内边距。
@@ -3481,26 +3506,55 @@ class Card(tk.Frame):
         return widget_class(self.pad_frame, **kw)
 
 
+def _button_palette(kind):
+    """按当前主题返回 (bg, fg, active_bg, hover_bg)。"""
+    return {
+        "primary": (WC.GREEN, "#FFFFFF", WC.GREEN_DARK, WC.GREEN_DARK),
+        "danger": (WC.RED, "#FFFFFF", WC.RED_DARK, WC.RED_DARK),
+        "default": (WC.CARD, WC.TEXT, WC.BORDER, WC.GREEN_LIGHT),
+        "ghost": (WC.BG, WC.TEXT, WC.BORDER_LIGHT, WC.GREEN_LIGHT),
+    }.get(kind, (WC.GREEN, "#FFFFFF", WC.GREEN_DARK, WC.GREEN_DARK))
+
+
 def wechat_button(parent, text, command, kind="primary", **kw):
-    """微信风按钮:主操作绿色 / 危险红色 / 次要灰白。"""
-    color_map = {
-        "primary": (WC.GREEN, "#FFFFFF", WC.GREEN_DARK),
-        "danger": (WC.RED, "#FFFFFF", WC.RED_DARK),
-        "default": (WC.CARD, WC.TEXT, WC.BORDER),
-        "ghost": (WC.BG, WC.TEXT, WC.BORDER_LIGHT),
-    }
-    bg, fg, active_bg = color_map.get(kind, color_map["primary"])
+    """微信风按钮:主操作主色 / 危险红色 / 次要白底描边 / 幽灵按钮。"""
+    bg, fg, active_bg, _hover_bg = _button_palette(kind)
     font = kw.pop("font", ("Microsoft YaHei UI", 10, "bold" if kind in ("primary", "danger") else "normal"))
     padx = kw.pop("padx", 16)
     pady = kw.pop("pady", 7)
-    return tk.Button(
+    border = WC.BORDER if kind == "default" else None
+
+    btn = tk.Button(
         parent, text=text, command=command,
         bg=bg, fg=fg, activebackground=active_bg, activeforeground=fg,
+        disabledforeground=WC.TEXT3,
         font=font, relief="flat", bd=0,
+        highlightthickness=1 if border else 0,
+        highlightbackground=border or bg,
+        highlightcolor=border or bg,
         padx=padx, pady=pady,
         cursor="hand2",
         **kw
     )
+
+    def _paint(hover=False):
+        b, f, ab, hb = _button_palette(kind)
+        border_color = WC.BORDER if kind == "default" else b
+        try:
+            btn.configure(
+                bg=hb if hover else b,
+                fg=f,
+                activebackground=ab,
+                activeforeground=f,
+                highlightbackground=border_color,
+                highlightcolor=border_color,
+            )
+        except Exception:
+            pass
+
+    btn.bind("<Enter>", lambda _e: _paint(True))
+    btn.bind("<Leave>", lambda _e: _paint(False))
+    return btn
 
 
 def ask_typed_confirmation(parent, title: str, prompt: str, expected: str) -> bool:
@@ -3563,12 +3617,8 @@ def _build_confirm_dialog(parent, title: str, prompt: str, expected: str):
     entry_frame.pack(fill=tk.X, padx=16, pady=(0, 4))
     tk.Label(entry_frame, text="输入:", font=("Microsoft YaHei UI", 10),
              bg=WC.BG, fg=WC.TEXT).pack(side=tk.LEFT, padx=(0, 6))
-    entry = tk.Entry(
-        entry_frame, font=("Consolas", 11),
-        bg=WC.CARD, fg=WC.TEXT, relief="solid", bd=1,
-        highlightthickness=1, highlightbackground=WC.BORDER,
-    )
-    entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4)
+    entry = flat_entry(entry_frame, font=("Consolas", 11))
+    entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5)
 
     err_lbl = tk.Label(dlg, text="", font=("Microsoft YaHei UI", 9),
                        bg=WC.BG, fg=WC.RED)
@@ -3648,7 +3698,7 @@ class CleanerTab:
     def _build_disk_card(self):
         """顶部:磁盘信息 + 可清理总量 + 本次进度。"""
         disk_card = Card(self.parent, padding=14)
-        disk_card.pack(fill=tk.X, padx=12, pady=(12, 8))
+        disk_card.pack(fill=tk.X, padx=0, pady=(0, 8))
 
         top = tk.Frame(disk_card.pad_frame, bg=WC.CARD)
         top.pack(fill=tk.X)
@@ -3692,7 +3742,7 @@ class CleanerTab:
     def _build_targets_tree(self):
         """中部:三档清理项树(可滚动卡片,带全选/反选/仅安全)。"""
         list_card = Card(self.parent, padding=8)
-        list_card.pack(fill=tk.BOTH, expand=True, padx=12, pady=8)
+        list_card.pack(fill=tk.BOTH, expand=True, padx=0, pady=8)
 
         # 标题行
         title_row = tk.Frame(list_card.pad_frame, bg=WC.CARD)
@@ -3739,26 +3789,32 @@ class CleanerTab:
         确保不被 list_card(expand=True) 抢占空间。pack 顺序见 _build() 注释。
         """
         action_card = Card(self.parent, padding=14)
-        action_card.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=(0, 12))
+        action_card.pack(side=tk.BOTTOM, fill=tk.X, padx=0, pady=0)
 
         act_top = tk.Frame(action_card.pad_frame, bg=WC.CARD)
         act_top.pack(fill=tk.X)
 
-        # 左:扫描 + 刷新 + 白名单
+        # 第一行只放主要操作；第二行放清理选项，避免小窗口挤压按钮文字。
         left_act = tk.Frame(act_top, bg=WC.CARD)
         left_act.pack(side=tk.LEFT)
-        self.scan_btn = wechat_button(left_act, "🔍 扫描", self._on_scan, kind="primary")
+        self.scan_btn = wechat_button(left_act, "扫描", self._on_scan, kind="primary")
         self.scan_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.refresh_btn = wechat_button(left_act, "🔄 刷新磁盘", self._refresh_disk, kind="default")
-        self.refresh_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self.wl_btn = wechat_button(left_act, "🛡 白名单", self._on_whitelist, kind="default")
+        self.refresh_btn = wechat_button(left_act, "刷新磁盘", self._refresh_disk, kind="default")
+        self.refresh_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.wl_btn = wechat_button(left_act, "白名单", self._on_whitelist, kind="default")
         self.wl_btn.pack(side=tk.LEFT)
 
-        # 中:选项
-        mid_act = tk.Frame(act_top, bg=WC.CARD)
-        mid_act.pack(side=tk.LEFT, padx=24)
+        right_act = tk.Frame(act_top, bg=WC.CARD)
+        right_act.pack(side=tk.RIGHT)
+        self.cancel_btn = wechat_button(right_act, "取消", self._on_cancel, kind="default", state=tk.DISABLED)
+        self.cancel_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        self.clean_btn = wechat_button(right_act, "一键清理", self._on_clean, kind="danger")
+        self.clean_btn.pack(side=tk.RIGHT)
+
+        options = tk.Frame(action_card.pad_frame, bg=WC.CARD)
+        options.pack(fill=tk.X, pady=(8, 0))
         self.create_restore_var = tk.IntVar(value=1)
-        tk.Checkbutton(mid_act, text="清理前创建还原点",
+        tk.Checkbutton(options, text="清理前创建还原点",
                        variable=self.create_restore_var,
                        bg=WC.CARD, fg=WC.TEXT,
                        activebackground=WC.CARD, activeforeground=WC.TEXT,
@@ -3766,22 +3822,13 @@ class CleanerTab:
                        font=("Microsoft YaHei UI", 9), relief="flat", bd=0
                        ).pack(side=tk.LEFT)
         self.empty_recycle_var = tk.IntVar(value=1)
-        tk.Checkbutton(mid_act, text="同时清空回收站",
+        tk.Checkbutton(options, text="同时清空回收站",
                        variable=self.empty_recycle_var,
                        bg=WC.CARD, fg=WC.TEXT,
                        activebackground=WC.CARD, activeforeground=WC.TEXT,
                        selectcolor=WC.CARD,
                        font=("Microsoft YaHei UI", 9), relief="flat", bd=0
-                       ).pack(side=tk.LEFT, padx=(10, 0))
-
-        # 右:取消 + 清理
-        right_act = tk.Frame(act_top, bg=WC.CARD)
-        right_act.pack(side=tk.RIGHT)
-        self.cancel_btn = wechat_button(right_act, "取消", self._on_cancel, kind="default", state=tk.DISABLED)
-        self.cancel_btn.config(state=tk.DISABLED)
-        self.cancel_btn.pack(side=tk.RIGHT, padx=(8, 0))
-        self.clean_btn = wechat_button(right_act, "🧹 一键清理", self._on_clean, kind="danger")
-        self.clean_btn.pack(side=tk.RIGHT)
+                       ).pack(side=tk.LEFT, padx=(16, 0))
 
     def _refresh_disk(self):
         info = get_disk_usage("C")
@@ -3923,7 +3970,7 @@ class CleanerTab:
         # 容器,根据状态 pack/forget
         self.adv_container = tk.Frame(self.list_inner, bg=WC.CARD)
         for t in advanced_items:
-            self._render_target_row(self.adv_container, t, WC.RED, "🔥 高级")
+            self._render_target_row(self.adv_container, t, WC.RED, "▲ 高级")
 
         def _toggle_advanced(_evt=None):
             self.adv_expanded = not getattr(self, "adv_expanded", False)
@@ -3972,7 +4019,7 @@ class CleanerTab:
 
         # 顶部说明
         tk.Label(
-            dlg, text="🛡 清理白名单",
+            dlg, text="清理白名单",
             font=("Microsoft YaHei UI", 14, "bold"),
             bg=WC.BG, fg=WC.TEXT
         ).pack(anchor=tk.W, padx=16, pady=(14, 4))
@@ -4029,7 +4076,7 @@ class CleanerTab:
                 messagebox.showerror("错误", str(e), parent=dlg)
         wechat_button(btn_row, "取消", dlg.destroy, kind="default"
                       ).pack(side=tk.RIGHT, padx=(8, 0))
-        wechat_button(btn_row, "💾 保存", _save, kind="primary"
+        wechat_button(btn_row, "保存", _save, kind="primary"
                       ).pack(side=tk.RIGHT)
 
     def _on_scan(self):
@@ -4113,7 +4160,7 @@ class CleanerTab:
         if advanced:
             names = "、".join(t["name"] for t in advanced[:3])
             more = f"等 {len(advanced)} 个" if len(advanced) > 3 else ""
-            msg += f"🔥 包含高级系统操作: {names}{more}\n"
+            msg += f"▲ 包含高级系统操作: {names}{more}\n"
         msg += "\n是否继续?"
         if not messagebox.askyesno("确认清理", msg):
             return
@@ -4309,82 +4356,78 @@ class BigFilesTab:
     def _build(self):
         # 工具栏
         bar = Card(self.parent, padding=12)
-        bar.pack(fill=tk.X, padx=12, pady=(12, 8))
+        bar.pack(fill=tk.X, padx=0, pady=(0, 8))
         bar_inner = bar.pad_frame
 
-        # 第一行:目录 + 最小 + 显示 + 扫描
+        # 工具栏分行：第一行目录与扫描操作，第二行筛选，第三行排除规则。
+        # 用 grid 给路径列伸缩，避免右侧按钮在窄窗口或高 DPI 下被挤出。
         top = tk.Frame(bar_inner, bg=WC.CARD)
         top.pack(fill=tk.X)
+        top.columnconfigure(1, weight=1)
 
-        tk.Label(top, text="扫描目录:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(top, text="扫描目录", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.path_var = tk.StringVar(value=str(Path.home()))
-        path_entry = tk.Entry(top, textvariable=self.path_var,
-                              font=("Microsoft YaHei UI", 10),
-                              bg=WC.CARD, fg=WC.TEXT, relief="solid", bd=1,
-                              highlightthickness=0, highlightbackground=WC.BORDER)
-        path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=4)
+        path_entry = flat_entry(top, self.path_var)
+        path_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8), ipady=5)
 
-        browse_btn = wechat_button(top, "📁 浏览", self._browse, kind="default")
-        browse_btn.pack(side=tk.LEFT, padx=(0, 12))
+        browse_btn = wechat_button(top, "浏览", self._browse, kind="default")
+        browse_btn.grid(row=0, column=2, padx=(0, 8))
 
-        tk.Label(top, text="最小:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 4))
-        self.min_size_var = tk.StringVar(value="100")
-        size_combo = wechat_optionmenu(top, self.min_size_var, ["10", "50", "100", "500", "1024"], width=8)
-        size_combo.pack(side=tk.LEFT, padx=(0, 4))
-        tk.Label(top, text="MB", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 12))
-
-        tk.Label(top, text="显示:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 4))
-        self.top_n_var = tk.StringVar(value="100")
-        n_combo = wechat_optionmenu(top, self.top_n_var, ["50", "100", "200", "500"], width=6)
-        n_combo.pack(side=tk.LEFT, padx=(0, 12))
-
-        self.scan_btn = wechat_button(top, "🔍 开始扫描", self._on_scan, kind="primary")
-        self.scan_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.scan_btn = wechat_button(top, "开始扫描", self._on_scan, kind="primary")
+        self.scan_btn.grid(row=0, column=3, padx=(0, 8))
         self.cancel_btn = wechat_button(top, "取消", self._on_cancel, kind="default")
         self.cancel_btn.config(state=tk.DISABLED)
-        self.cancel_btn.pack(side=tk.LEFT)
+        self.cancel_btn.grid(row=0, column=4)
 
-        # 第二行:扩展名 + 时间 + 排除
         filt = tk.Frame(bar_inner, bg=WC.CARD)
         filt.pack(fill=tk.X, pady=(10, 0))
 
-        tk.Label(filt, text="扩展名:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 4))
-        self.ext_var = tk.StringVar(value="全部")
-        ext_options = ["全部", "视频(.mp4,.mkv,.avi)", "图片(.jpg,.png,.psd)",
-                       "压缩包(.zip,.rar,.7z)", "镜像(.iso)", "可执行(.exe,.msi)"]
-        ext_combo = wechat_optionmenu(filt, self.ext_var, ext_options, width=22)
-        ext_combo.pack(side=tk.LEFT, padx=(0, 12))
+        tk.Label(filt, text="最小文件", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        self.min_size_var = tk.StringVar(value="100")
+        size_combo = wechat_optionmenu(filt, self.min_size_var, ["10", "50", "100", "500", "1024"], width=6)
+        size_combo.pack(side=tk.LEFT, padx=(0, 4))
+        tk.Label(filt, text="MB", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 16))
 
-        tk.Label(filt, text="时间:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Label(filt, text="显示数量", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        self.top_n_var = tk.StringVar(value="100")
+        n_combo = wechat_optionmenu(filt, self.top_n_var, ["50", "100", "200", "500"], width=5)
+        n_combo.pack(side=tk.LEFT, padx=(0, 16))
+
+        tk.Label(filt, text="修改时间", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
         self.time_var = tk.StringVar(value="不限")
         time_combo = wechat_optionmenu(
             filt, self.time_var,
-            ["不限", "近 1 年", "近 2 年", "近 5 年"], width=10
+            ["不限", "近 1 年", "近 2 年", "近 5 年"], width=8
         )
-        time_combo.pack(side=tk.LEFT, padx=(0, 12))
+        time_combo.pack(side=tk.LEFT)
 
-        tk.Label(filt, text="排除目录:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 4))
+        exclude = tk.Frame(bar_inner, bg=WC.CARD)
+        exclude.pack(fill=tk.X, pady=(10, 0))
+        tk.Label(exclude, text="文件类型", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        self.ext_var = tk.StringVar(value="全部")
+        ext_options = ["全部", "视频(.mp4,.mkv,.avi)", "图片(.jpg,.png,.psd)",
+                       "压缩包(.zip,.rar,.7z)", "镜像(.iso)", "可执行(.exe,.msi)"]
+        ext_combo = wechat_optionmenu(exclude, self.ext_var, ext_options, width=20)
+        ext_combo.pack(side=tk.LEFT, padx=(0, 16))
+        tk.Label(exclude, text="排除目录", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 8))
         self.skip_var = tk.StringVar(value="node_modules,.git,.venv,__pycache__")
-        skip_entry = tk.Entry(filt, textvariable=self.skip_var,
-                              font=("Microsoft YaHei UI", 10),
-                              bg=WC.CARD, fg=WC.TEXT, relief="solid", bd=1,
-                              highlightthickness=0, highlightbackground=WC.BORDER)
-        skip_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4)
+        skip_entry = flat_entry(exclude, self.skip_var)
+        skip_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5)
 
         # 结果区
         result_card = Card(self.parent, padding=8)
-        result_card.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+        result_card.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
 
         cols = ("size", "path", "mtime")
         self.tree = ttk.Treeview(result_card.pad_frame, columns=cols, show="headings",
-                                 style="WC.Treeview")
+                                 style="WC.Treeview", selectmode="extended")
         self.tree.heading("size", text="大小")
         self.tree.heading("path", text="路径")
         self.tree.heading("mtime", text="修改时间")
@@ -4404,7 +4447,10 @@ class BigFilesTab:
         self.context_menu.add_command(label="在资源管理器中打开", command=self._open_in_explorer)
         self.context_menu.add_command(label="复制路径", command=self._copy_path)
         self.context_menu.add_separator()
-        self.context_menu.add_command(label="删除文件(到回收站)", command=self._delete_to_recycle)
+        self.context_menu.add_command(label="复制所选到...", command=self._copy_selected)
+        self.context_menu.add_command(label="移动所选到...", command=self._move_selected)
+        self.context_menu.add_separator()
+        self.context_menu.add_command(label="删除所选(到回收站)", command=self._delete_selected_to_recycle)
 
     def _browse(self):
         d = filedialog.askdirectory(title="选择扫描目录", initialdir=self.path_var.get())
@@ -4414,7 +4460,8 @@ class BigFilesTab:
     def _show_context_menu(self, event):
         item = self.tree.identify_row(event.y)
         if item:
-            self.tree.selection_set(item)
+            if item not in self.tree.selection():
+                self.tree.selection_set(item)
             self.context_menu.tk_popup(event.x_root, event.y_root)
 
     def _get_selected_path(self):
@@ -4435,18 +4482,99 @@ class BigFilesTab:
             self.parent.clipboard_append(p)
             self.log(f"已复制: {p}", "ok")
 
-    def _delete_to_recycle(self):
-        p = self._get_selected_path()
-        if not p:
+    def _get_selected_paths(self):
+        paths = []
+        for iid in self.tree.selection():
+            vals = self.tree.item(iid).get("values") or []
+            if len(vals) > 1:
+                paths.append(str(vals[1]))
+        return paths
+
+    def _copy_selected(self):
+        self._transfer_selected(move=False)
+
+    def _move_selected(self):
+        self._transfer_selected(move=True)
+
+    def _transfer_selected(self, move):
+        paths = [p for p in self._get_selected_paths() if os.path.exists(p)]
+        if not paths:
             return
-        if not messagebox.askyesno("确认", f"删除此文件?(移到回收站)\n\n{p}"):
+        dest = filedialog.askdirectory(title="选择目标文件夹")
+        if not dest:
             return
-        # 用 Windows 原生 SHFileOperationW(完全静默,无 PowerShell 窗口)
-        if move_to_recycle_bin(p):
-            self.log(f"已移到回收站: {p}", "ok")
-            self.tree.delete(self.tree.selection()[0])
-        else:
-            self.log(f"移到回收站失败: {p}", "err")
+        if move and not messagebox.askyesno(
+            "确认移动",
+            f"将 {len(paths)} 个文件移动到:\n{dest}\n\n移动后源文件将被删除,是否继续?",
+        ):
+            return
+        op = "移动" if move else "复制"
+        self.log(f"[大文件] 开始{op} {len(paths)} 个文件到 {dest}", "info")
+        threading.Thread(
+            target=self._transfer_worker, args=(paths, dest, move), daemon=True
+        ).start()
+
+    def _transfer_worker(self, paths, dest, move):
+        ok = fail = 0
+        op = "移动" if move else "复制"
+        for src in paths:
+            try:
+                target = os.path.join(dest, os.path.basename(src))
+                if os.path.exists(target):
+                    base, ext = os.path.splitext(os.path.basename(src))
+                    i = 1
+                    while os.path.exists(target):
+                        target = os.path.join(dest, f"{base} ({i}){ext}")
+                        i += 1
+                if move:
+                    shutil.move(src, target)
+                else:
+                    shutil.copy2(src, target)
+                ok += 1
+            except Exception as e:
+                fail += 1
+                self.log(f"[大文件] {op}失败: {src}: {e}", "err")
+        self.parent.after(0, self._transfer_done, ok, fail, move)
+
+    def _transfer_done(self, ok, fail, move):
+        op = "移动" if move else "复制"
+        self.log(
+            f"[大文件] {op}完成: 成功 {ok} 个" + (f", 失败 {fail} 个" if fail else ""),
+            "ok" if fail == 0 else "warn",
+        )
+        if move:
+            for iid in list(self.tree.get_children()):
+                vals = self.tree.item(iid).get("values") or []
+                if len(vals) > 1 and not os.path.exists(str(vals[1])):
+                    self.tree.delete(iid)
+
+    def _delete_selected_to_recycle(self):
+        paths = [p for p in self._get_selected_paths() if os.path.exists(p)]
+        if not paths:
+            return
+        preview = "\n".join(paths[:10])
+        if len(paths) > 10:
+            preview += f"\n... 以及另外 {len(paths) - 10} 个文件"
+        if not messagebox.askyesno(
+            "确认删除", f"将以下 {len(paths)} 个文件移入回收站?\n\n{preview}"
+        ):
+            return
+        ok = fail = 0
+        removed = set()
+        for p in paths:
+            if move_to_recycle_bin(p):
+                ok += 1
+                removed.add(p)
+            else:
+                fail += 1
+        self.log(
+            f"[大文件] 已移入回收站 {ok} 个" + (f", 失败 {fail} 个" if fail else ""),
+            "ok" if fail == 0 else "warn",
+        )
+        for iid in list(self.tree.get_children()):
+            vals = self.tree.item(iid).get("values") or []
+            if len(vals) > 1 and str(vals[1]) in removed:
+                self.tree.delete(iid)
 
     def _on_scan(self):
         if self.busy:
@@ -4557,50 +4685,50 @@ class FolderSizeTab:
 
     def _build(self):
         bar = Card(self.parent, padding=12)
-        bar.pack(fill=tk.X, padx=12, pady=(12, 8))
+        bar.pack(fill=tk.X, padx=0, pady=(0, 8))
 
         top = tk.Frame(bar.pad_frame, bg=WC.CARD)
         top.pack(fill=tk.X)
+        top.columnconfigure(1, weight=1)
 
-        tk.Label(top, text="扫描目录:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(top, text="扫描目录", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.path_var = tk.StringVar(value=str(Path.home()))
-        path_entry = tk.Entry(top, textvariable=self.path_var,
-                              font=("Microsoft YaHei UI", 10),
-                              bg=WC.CARD, fg=WC.TEXT, relief="solid", bd=1,
-                              highlightthickness=0, highlightbackground=WC.BORDER)
-        path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=4)
+        path_entry = flat_entry(top, self.path_var)
+        path_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8), ipady=5)
 
-        browse_btn = wechat_button(top, "📁 浏览", self._browse, kind="default")
-        browse_btn.pack(side=tk.LEFT, padx=(0, 12))
+        browse_btn = wechat_button(top, "浏览", self._browse, kind="default")
+        browse_btn.grid(row=0, column=2, padx=(0, 8))
 
-        tk.Label(top, text="深度:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 4))
-        self.depth_var = tk.StringVar(value="3")
-        depth_combo = wechat_optionmenu(top, self.depth_var, ["1", "2", "3", "4", "5"], width=4)
-        depth_combo.pack(side=tk.LEFT, padx=(0, 4))
-        tk.Label(top, text="层", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 12))
-
-        tk.Label(top, text="显示:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 4))
-        self.top_n_var = tk.StringVar(value="50")
-        n_combo = wechat_optionmenu(top, self.top_n_var, ["20", "50", "100", "200"], width=6)
-        n_combo.pack(side=tk.LEFT, padx=(0, 12))
-
-        self.scan_btn = wechat_button(top, "🔍 开始扫描", self._on_scan, kind="primary")
-        self.scan_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.scan_btn = wechat_button(top, "开始扫描", self._on_scan, kind="primary")
+        self.scan_btn.grid(row=0, column=3, padx=(0, 8))
         self.cancel_btn = wechat_button(top, "取消", self._on_cancel, kind="default")
         self.cancel_btn.config(state=tk.DISABLED)
-        self.cancel_btn.pack(side=tk.LEFT)
+        self.cancel_btn.grid(row=0, column=4)
+
+        filt = tk.Frame(bar.pad_frame, bg=WC.CARD)
+        filt.pack(fill=tk.X, pady=(10, 0))
+        tk.Label(filt, text="递归深度", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        self.depth_var = tk.StringVar(value="3")
+        depth_combo = wechat_optionmenu(filt, self.depth_var, ["1", "2", "3", "4", "5"], width=4)
+        depth_combo.pack(side=tk.LEFT, padx=(0, 4))
+        tk.Label(filt, text="层", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 16))
+
+        tk.Label(filt, text="显示数量", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        self.top_n_var = tk.StringVar(value="50")
+        n_combo = wechat_optionmenu(filt, self.top_n_var, ["20", "50", "100", "200"], width=5)
+        n_combo.pack(side=tk.LEFT)
 
         # 结果区
         result_card = Card(self.parent, padding=8)
-        result_card.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+        result_card.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
 
         cols = ("size", "files", "path")
         self.tree = ttk.Treeview(result_card.pad_frame, columns=cols, show="headings",
-                                 style="WC.Treeview")
+                                 style="WC.Treeview", selectmode="extended")
         self.tree.heading("size", text="大小")
         self.tree.heading("files", text="文件数")
         self.tree.heading("path", text="路径")
@@ -4619,6 +4747,11 @@ class FolderSizeTab:
         self.context_menu = tk.Menu(self.tree, tearoff=0)
         self.context_menu.add_command(label="在资源管理器中打开", command=self._open_in_explorer)
         self.context_menu.add_command(label="复制路径", command=self._copy_path)
+        self.context_menu.add_separator()
+        self.context_menu.add_command(label="复制所选到...", command=self._copy_selected)
+        self.context_menu.add_command(label="移动所选到...", command=self._move_selected)
+        self.context_menu.add_separator()
+        self.context_menu.add_command(label="删除所选(到回收站)", command=self._delete_selected_to_recycle)
 
     def _browse(self):
         d = filedialog.askdirectory(title="选择扫描目录", initialdir=self.path_var.get())
@@ -4628,7 +4761,8 @@ class FolderSizeTab:
     def _show_context_menu(self, event):
         item = self.tree.identify_row(event.y)
         if item:
-            self.tree.selection_set(item)
+            if item not in self.tree.selection():
+                self.tree.selection_set(item)
             self.context_menu.tk_popup(event.x_root, event.y_root)
 
     def _get_selected_path(self):
@@ -4647,7 +4781,117 @@ class FolderSizeTab:
         if p:
             self.parent.clipboard_clear()
             self.parent.clipboard_append(p)
-            self.log(f"已复制: {p}", "ok")
+            self.log(f"[文件夹] 已复制路径: {p}", "ok")
+
+    def _get_selected_paths(self):
+        paths = []
+        for iid in self.tree.selection():
+            vals = self.tree.item(iid).get("values") or []
+            if len(vals) > 2:
+                paths.append(str(vals[2]))
+        return paths
+
+    def _copy_selected(self):
+        self._transfer_selected(move=False)
+
+    def _move_selected(self):
+        self._transfer_selected(move=True)
+
+    def _transfer_selected(self, move):
+        if self.busy:
+            return
+        paths = [p for p in self._get_selected_paths() if os.path.isdir(p)]
+        if not paths:
+            return
+        dest = filedialog.askdirectory(title="选择目标文件夹")
+        if not dest:
+            return
+        dest_abs = os.path.abspath(dest)
+        for src in paths:
+            src_abs = os.path.abspath(src)
+            try:
+                if os.path.commonpath([src_abs, dest_abs]) == src_abs:
+                    messagebox.showerror("无法操作", f"目标不能是源文件夹自身或其子目录:\n{src}")
+                    return
+            except ValueError:
+                pass
+            if move and os.path.normcase(os.path.dirname(src_abs)) == os.path.normcase(dest_abs):
+                messagebox.showerror("无法移动", f"目标位置与源文件夹当前位置相同:\n{src}")
+                return
+        if move and not messagebox.askyesno(
+            "确认移动", f"将 {len(paths)} 个文件夹移动到:\n{dest}\n\n是否继续?"
+        ):
+            return
+        op = "移动" if move else "复制"
+        self.busy = True
+        self.scan_btn.config(state=tk.DISABLED)
+        self.log(f"[文件夹] 开始{op} {len(paths)} 个文件夹到 {dest}", "info")
+        threading.Thread(
+            target=self._transfer_worker, args=(paths, dest, move), daemon=True
+        ).start()
+
+    def _transfer_worker(self, paths, dest, move):
+        ok = fail = 0
+        op = "移动" if move else "复制"
+        for src in paths:
+            try:
+                name = os.path.basename(os.path.normpath(src))
+                target = os.path.join(dest, name)
+                if os.path.exists(target):
+                    i = 1
+                    while os.path.exists(target):
+                        target = os.path.join(dest, f"{name} ({i})")
+                        i += 1
+                if move:
+                    shutil.move(src, target)
+                else:
+                    shutil.copytree(src, target)
+                ok += 1
+            except Exception as e:
+                fail += 1
+                self.log(f"[文件夹] {op}失败: {src}: {e}", "err")
+        self.parent.after(0, self._transfer_done, ok, fail, move)
+
+    def _transfer_done(self, ok, fail, move):
+        op = "移动" if move else "复制"
+        self.busy = False
+        self.scan_btn.config(state=tk.NORMAL)
+        self.log(
+            f"[文件夹] {op}完成: 成功 {ok} 个" + (f", 失败 {fail} 个" if fail else ""),
+            "ok" if fail == 0 else "warn",
+        )
+        if move:
+            for iid in list(self.tree.get_children()):
+                vals = self.tree.item(iid).get("values") or []
+                if len(vals) > 2 and not os.path.exists(str(vals[2])):
+                    self.tree.delete(iid)
+
+    def _delete_selected_to_recycle(self):
+        paths = [p for p in self._get_selected_paths() if os.path.isdir(p)]
+        if not paths:
+            return
+        preview = "\n".join(paths[:10])
+        if len(paths) > 10:
+            preview += f"\n... 以及另外 {len(paths) - 10} 个文件夹"
+        if not messagebox.askyesno(
+            "确认删除", f"将以下 {len(paths)} 个文件夹移入回收站?\n\n{preview}"
+        ):
+            return
+        try:
+            ok, failed_paths = move_to_recycle_bin_batch(paths)
+        except Exception as e:
+            self.log(f"[文件夹] 移入回收站失败: {e}", "err")
+            return
+        failed = set(failed_paths)
+        removed = set(paths) - failed
+        self.log(
+            f"[文件夹] 已移入回收站 {ok} 个" + (f", 失败 {len(failed)} 个" if failed else ""),
+            "ok" if not failed else "warn",
+        )
+        for iid in list(self.tree.get_children()):
+            vals = self.tree.item(iid).get("values") or []
+            if len(vals) > 2 and str(vals[2]) in removed:
+                self.tree.delete(iid)
 
     def _on_scan(self):
         if self.busy:
@@ -4725,52 +4969,50 @@ class DuplicateTab:
     def _build(self):
         # 工具栏
         bar = Card(self.parent, padding=12)
-        bar.pack(fill=tk.X, padx=12, pady=(12, 8))
+        bar.pack(fill=tk.X, padx=0, pady=(0, 8))
 
         top = tk.Frame(bar.pad_frame, bg=WC.CARD)
         top.pack(fill=tk.X)
+        top.columnconfigure(1, weight=1)
 
-        tk.Label(top, text="扫描目录:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(top, text="扫描目录", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.path_var = tk.StringVar(value=str(Path.home() / "Documents"))
-        path_entry = tk.Entry(top, textvariable=self.path_var,
-                              font=("Microsoft YaHei UI", 10),
-                              bg=WC.CARD, fg=WC.TEXT, relief="solid", bd=1,
-                              highlightthickness=0, highlightbackground=WC.BORDER)
-        path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), ipady=4)
+        path_entry = flat_entry(top, self.path_var)
+        path_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8), ipady=5)
 
-        browse_btn = wechat_button(top, "📁 浏览", self._browse, kind="default")
-        browse_btn.pack(side=tk.LEFT, padx=(0, 12))
+        browse_btn = wechat_button(top, "浏览", self._browse, kind="default")
+        browse_btn.grid(row=0, column=2, padx=(0, 8))
 
-        tk.Label(top, text="最小:", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 4))
-        self.min_size_var = tk.StringVar(value="1")
-        size_combo = wechat_optionmenu(top, self.min_size_var, ["1", "10", "50", "100", "500"], width=6)
-        size_combo.pack(side=tk.LEFT, padx=(0, 4))
-        tk.Label(top, text="MB", font=("Microsoft YaHei UI", 10),
-                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 12))
-
-        self.scan_btn = wechat_button(top, "🔍 查找重复", self._on_scan, kind="primary")
-        self.scan_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.scan_btn = wechat_button(top, "查找重复", self._on_scan, kind="primary")
+        self.scan_btn.grid(row=0, column=3, padx=(0, 8))
         self.cancel_btn = wechat_button(top, "取消", self._on_cancel, kind="default")
         self.cancel_btn.config(state=tk.DISABLED)
-        self.cancel_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.cancel_btn.grid(row=0, column=4)
 
-        # 统计 + 删除按钮
-        self.summary_lbl = tk.Label(top, text="", font=("Microsoft YaHei UI", 10),
+        actions = tk.Frame(bar.pad_frame, bg=WC.CARD)
+        actions.pack(fill=tk.X, pady=(10, 0))
+        tk.Label(actions, text="最小文件", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT, padx=(0, 6))
+        self.min_size_var = tk.StringVar(value="1")
+        size_combo = wechat_optionmenu(actions, self.min_size_var, ["1", "10", "50", "100", "500"], width=5)
+        size_combo.pack(side=tk.LEFT, padx=(0, 4))
+        tk.Label(actions, text="MB", font=("Microsoft YaHei UI", 10),
+                 bg=WC.CARD, fg=WC.TEXT2).pack(side=tk.LEFT)
+
+        self.summary_lbl = tk.Label(actions, text="", font=("Microsoft YaHei UI", 10),
                                     bg=WC.CARD, fg=WC.GREEN)
-        self.summary_lbl.pack(side=tk.LEFT, padx=(12, 6))
-        # 展开/收起按钮
-        expand_btn = wechat_button(top, "▼ 全部展开", self._expand_all, kind="ghost",
+        self.summary_lbl.pack(side=tk.LEFT, padx=(20, 6))
+        expand_btn = wechat_button(actions, "▼ 全部展开", self._expand_all, kind="ghost",
                                     font=("Microsoft YaHei UI", 9), padx=10, pady=3)
-        expand_btn.pack(side=tk.RIGHT, padx=(0, 4))
-        self.delete_btn = wechat_button(top, "🗑 删除选中", self._on_delete, kind="danger")
+        expand_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        self.delete_btn = wechat_button(actions, "删除选中", self._on_delete, kind="danger")
         self.delete_btn.config(state=tk.DISABLED)
-        self.delete_btn.pack(side=tk.RIGHT, padx=(0, 4))
+        self.delete_btn.pack(side=tk.RIGHT)
 
         # 结果区(分组展示)
         result_card = Card(self.parent, padding=8)
-        result_card.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
+        result_card.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
 
         # 用 Treeview,带组头(用 ¶ 标识)
         cols = ("select", "path", "size")
@@ -4900,7 +5142,7 @@ class DuplicateTab:
                 # 类别头
                 self.parent.after(0, lambda ext=ext, w=ext_waste, n=ext_files: self.tree.insert(
                     "", "end",
-                    values=("▼", f"📂 {ext}  ·  {len(groups)} 组  ·  {ext_files} 个文件  ·  浪费 {human_size(w)}", ""),
+                    values=("▼", f"▸ {ext}  ·  {len(groups)} 组  ·  {ext_files} 个文件  ·  浪费 {human_size(w)}", ""),
                     tags=("group",), open=True
                 ))
                 for i, group in enumerate(groups, 1):
@@ -5007,7 +5249,7 @@ class MainWindow:
                           e, __import__("traceback").format_exc())
             raise
         try:
-            self.root.title(f"{APP_NAME} v{APP_VERSION}")
+            self.root.title(f"{APP_NAME} V{APP_VERSION}")
             self.root.geometry("1100x780")
             self.root.minsize(1000, 680)
             self.root.configure(bg=WC.BG)
@@ -5105,7 +5347,7 @@ class MainWindow:
         self.log_text.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
         self.log_text.config(state=tk.DISABLED)
 
-        self._log(f"欢迎使用 {APP_NAME} v{APP_VERSION}")
+        self._log(f"欢迎使用 {APP_NAME} V{APP_VERSION}")
         if is_admin():
             self._log("✓ 已以管理员身份运行", "ok")
         else:
@@ -5204,7 +5446,7 @@ class MainWindow:
             bg=WC.BG, fg=WC.TEXT
         ).pack(side=tk.LEFT)
         tk.Label(
-            frm, text=f"  v{APP_VERSION}",
+            frm, text=f"  V{APP_VERSION}",
             font=("Microsoft YaHei UI", 10),
             bg=WC.BG, fg=WC.TEXT3
         ).pack(side=tk.LEFT)
@@ -5341,7 +5583,7 @@ def _safe_input(prompt: str, default: str = "") -> str:
 
 def run_cli():
     """CLI 模式入口。所有 input() 调用通过 _safe_input 兜底,避免无 stdin 时崩溃。"""
-    print(f"{APP_NAME} v{APP_VERSION} (CLI 模式)")
+    print(f"{APP_NAME} V{APP_VERSION} (CLI 模式)")
     print("=" * 60)
     info = get_disk_usage("C")
     print(f"C 盘: {human_size(info['used'])} / {human_size(info['total'])} ({info['percent']:.1f}%)")
@@ -5430,7 +5672,7 @@ def _print_profile(as_json: bool = False) -> None:
         }, ensure_ascii=False, indent=2))
         return
     print("=" * 64)
-    print(f"  {APP_NAME} v{APP_VERSION} —— 本机档案")
+    print(f"  {APP_NAME} V{APP_VERSION} —— 本机档案")
     print("=" * 64)
     print(f"  主机     : {info.get('hostname')}  用户: {info.get('username')}")
     print(f"  档案版本 : {_mp.PROFILE_VERSION}  (构建于 {_mp.PROFILE_BUILT})")
@@ -5493,7 +5735,7 @@ def run_headless(argv: list) -> int:
                     root = tk.Tk()
                     root.withdraw()
                     messagebox.showinfo(
-                        "绿色垃圾文件清理器",
+                        "文件管理大师",
                         f"无头模式已完成。\n报告已保存到:\n{_out_file}",
                     )
                     root.destroy()
@@ -5710,7 +5952,7 @@ def main():
                 diag.append(f"日志: {_last_tb}")
                 diag_text = "\n".join(diag)
                 messagebox.showerror(
-                    f"{APP_NAME} v{APP_VERSION}",
+                    f"{APP_NAME} V{APP_VERSION}",
                     "CLI 模式无可用 stdin,且 GUI 也无法启动。\n\n"
                     "排查建议:\n"
                     "1. 右键 [运行.bat] → [以管理员身份运行] 重试\n"
