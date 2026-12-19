@@ -66,6 +66,7 @@ hiddenimports = [
     'machine_profile',            # 本机保护名单 / 本机专属清理项 / 缓存发现规则
     'file_sync',                  # 文件夹同步 / 目录比较 / 跨目录相同文件比对
     'fm_utils',                   # 文件信息 / 哈希 / 复制 / 忽略规则
+    'dir_compare',                # Beyond Compare 风格目录树比较 / 文本二进制内容比较
     # ---- 新版 UI 包(ui.app 在 main() 内动态导入,静态分析不到) ----
     *collect_submodules('ui'),
 ]
