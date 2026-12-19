@@ -91,7 +91,7 @@
 
 ## 7. 设置页「关于本软件」（2026-12-19）
 
-- `ui/pages/settings.py` 底部新增「关于本软件」区块：邮箱 `fangbaof@126.com`、GitHub 仓库地址（蓝色可点击，`webbrowser.open` 打开）。
+- `ui/pages/settings.py` 底部新增「关于本软件」区块：邮箱 `myopenclaw@163.com`、GitHub 仓库地址（蓝色可点击，`webbrowser.open` 打开）。
 
 ## 8. 通用版改造：多磁盘清理 + 去「本机专用版」（2026-12-19）
 

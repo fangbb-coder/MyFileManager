@@ -98,7 +98,7 @@ class SettingsPage(tk.Frame):
         about_card = Card(self, core)
         about_card.pack(fill=tk.X, pady=(tokens.SM, 0))
 
-        self._info_row(about_card.body, "邮箱", "fangbaof@126.com", WC.TEXT)
+        self._info_row(about_card.body, "邮箱", "myopenclaw@163.com", WC.TEXT)
 
         gh_row = tk.Frame(about_card.body, bg=WC.CARD)
         gh_row.pack(fill=tk.X, pady=2)

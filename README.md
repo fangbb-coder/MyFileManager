@@ -3,7 +3,7 @@
 Windows 磁盘深度清理 + 文件管理工具。单文件 exe，双击即用，无需安装 Python。
 
 **GitHub**：https://github.com/fangbb-coder/MyFileManager
-**联系**：fangbaof@126.com
+**联系**：myopenclaw@163.com
 
 ---
 
@@ -409,5 +409,5 @@ A：两种方式：
 ## 关于
 
 - 版本：V1.0
-- 联系：fangbaof@126.com
+- 联系：myopenclaw@163.com
 - 源码：https://github.com/fangbb-coder/MyFileManager
