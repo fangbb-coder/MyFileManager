@@ -42,14 +42,22 @@ class OverviewPage(tk.Frame):
         self.rows_host = tk.Frame(self.disk_card.body, bg=WC.CARD)
         self.rows_host.pack(fill=tk.BOTH, expand=True)
 
-        hint = HintLabel(
-            self, core, "清理前请确认勾选项；删除默认移入回收站，可恢复。",
-        )
-        hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.SM, 0))
+        self.hint = HintLabel(self, core, self._hint_text())
+        self.hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.SM, 0))
 
         self.disk_card.pack(fill=tk.BOTH, expand=True)
 
         self.refresh()
+
+    def _hint_text(self):
+        """提示文案必须与引擎当前的删除策略一致。"""
+        core = self.core
+        if core.get_delete_mode() == core.DELETE_MODE_PERMANENT:
+            return "清理前请确认勾选项；当前为永久删除，删除后不可恢复。"
+        if core.trash_supported():
+            return ("清理前请确认勾选项；删除默认移入回收站，可恢复"
+                    "（可在设置中改为永久删除）。")
+        return "清理前请确认勾选项；当前平台无回收站，删除后不可恢复。"
 
     def _drives(self):
         """枚举可用盘符(复用引擎层实现,排除光驱与不存在的盘符)。"""
@@ -61,6 +69,10 @@ class OverviewPage(tk.Frame):
 
     def refresh(self):
         WC = self.core.WC
+        try:
+            self.hint.config(text=self._hint_text())
+        except Exception:
+            pass
         for child in self.rows_host.winfo_children():
             child.destroy()
 

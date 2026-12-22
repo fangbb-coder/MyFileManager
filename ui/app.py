@@ -213,7 +213,17 @@ class MainWindow:
         try:
             path = _config_path()
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"theme": name}, ensure_ascii=False), encoding="utf-8")
+            # 读-改-写:config.json 里还存着 delete_mode 等其它设置,不能整体覆盖
+            data = {}
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            data["theme"] = name
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
 

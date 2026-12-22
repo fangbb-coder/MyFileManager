@@ -69,7 +69,7 @@ def detect_machine() -> dict:
     detected = []
     for name, (base, rel) in KNOWN_APP_MARKERS.items():
         try:
-            if os.path.exists(os.path.join(os.path.expandvars(base), rel)):
+            if os.path.exists(os.path.join(expand_vars(base), rel)):
                 detected.append(name)
         except (OSError, ValueError):
             continue
@@ -89,6 +89,8 @@ def detect_machine() -> dict:
 # 这些路径下的东西**一律不动**。用 %VAR% 占位,跨用户/跨机器自动展开。
 #
 # 判断依据是「这里的东西删了会不可恢复」,而不是「这里看起来像缓存」。
+# 注:%ROAMING% 是历史写法,已在 ENV_ALIASES 里显式映射到 %APPDATA%;
+#    展开不出来的变量按 fail-closed 处理(宁可保护,不误删)。
 
 PROTECT_PREFIXES = [
     # —— 用户文档与工作数据 ——
@@ -486,11 +488,63 @@ MACHINE_TARGETS = [
 
 # ====================== 路径工具 ======================
 
+# %ROAMING% 不是 Windows 的真实环境变量(历史写法),真正对应的是 %APPDATA%,
+# 即 C:\Users\<用户>\AppData\Roaming。早期版本把 %ROAMING% 直接写进保护名单
+# 与清理项,而 os.path.expandvars 不认识它 —— 展开后仍是字面量,
+# 于是 24 条保护前缀里有 7 条、25 个本机项里有 6 个**静默失效**
+# (保护规则形同虚设,清理项永远 0 字节)。
+# 这里显式定义别名,把历史写法映射到真实变量。
+ENV_ALIASES = {
+    "ROAMING": ("APPDATA",),
+}
+
+_VAR_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
+
+
+def resolve_var(name: str) -> str:
+    """取环境变量值,支持 ENV_ALIASES 别名;未定义返回空串。"""
+    pending = [name.upper()]
+    seen = set()
+    while pending:
+        cur = pending.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        value = os.environ.get(cur, "")
+        if value:
+            return value
+        pending.extend(alias.upper() for alias in ENV_ALIASES.get(cur, ()))
+    return ""
+
+
+def expand_vars(text: str) -> str:
+    """展开 %VAR%(含别名)。无法解析的变量原样保留,交给 fail-closed 逻辑处理。"""
+    if not text or "%" not in text:
+        return text
+
+    def _repl(match):
+        value = resolve_var(match.group(1))
+        return value if value else match.group(0)
+
+    return _VAR_RE.sub(_repl, text)
+
+
+def has_unresolved_vars(text: str) -> bool:
+    """展开后是否还残留未解析的 %VAR%。"""
+    return bool(_VAR_RE.search(text or ""))
+
+
 def expand(path: str) -> str:
-    """展开 %VAR% 环境变量并规整路径(不要求存在)。"""
-    p = os.path.expandvars(path)
-    p = os.path.expanduser(p)
-    return os.path.normpath(p)
+    """展开 %VAR%(含别名)与 ~,并规整路径(不要求存在)。"""
+    return os.path.normpath(os.path.expanduser(expand_vars(path)))
+
+
+def unresolved_prefixes() -> list:
+    """展开后仍未解析的保护前缀。
+
+    这些前缀按 fail-closed 处理:变量定位不到时,宁可多保护也不误删。
+    """
+    return [p for p in PROTECT_PREFIXES if has_unresolved_vars(expand(p))]
 
 
 def _norm(path: str) -> str:
@@ -508,25 +562,68 @@ def allowlist_paths() -> list:
     return [_norm(expand(p)) for p in DELETE_ALLOWLIST]
 
 
+# 展开结果缓存:删除入口会对每个文件做一次保护判定,
+# 每次都重新展开 24 条前缀太浪费。键 = 原始常量元组,
+# 调用方(或测试)临时改动 PROTECT_PREFIXES 时会自动重建。
+_PROTECT_CACHE = {}
+
+
+def _compiled_protection() -> tuple:
+    """预展开保护前缀与豁免清单,返回 (prefixes, allowlist)。
+
+    prefixes 的两类元素:
+      (head, None) — head 是已解析的绝对前缀,按目录前缀匹配
+      (None, tail) — 该前缀含未解析变量,只能拿去掉变量后的尾巴做后缀匹配
+                     (fail-closed:匹配到就保护)
+    """
+    key = (tuple(PROTECT_PREFIXES), tuple(DELETE_ALLOWLIST))
+    cached = _PROTECT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    prefixes = []
+    for raw in PROTECT_PREFIXES:
+        resolved = expand(raw)
+        if has_unresolved_vars(resolved):
+            tail = _norm(_VAR_RE.sub("", resolved)).strip("/")
+            prefixes.append((None, tail))
+        else:
+            prefixes.append((_norm(resolved), None))
+    allow = frozenset(_norm(expand(raw)) for raw in DELETE_ALLOWLIST)
+    data = (tuple(prefixes), allow)
+    if len(_PROTECT_CACHE) >= 8:
+        _PROTECT_CACHE.clear()
+    _PROTECT_CACHE[key] = data
+    return data
+
+
+def _matches_unresolved_tail(npath: str, tail: str) -> bool:
+    """fail-closed:变量无法解析时,路径里出现这段尾巴就当作受保护。"""
+    if not tail:
+        # 整条前缀全靠变量,定位不到 —— 宁可保护
+        return True
+    return ("/" + tail + "/") in ("/" + npath.strip("/") + "/")
+
+
 def is_allowlisted(path: str) -> bool:
     """是否命中精确豁免(允许删除,即使位于保护前缀之下)。"""
-    n = _norm(path)
-    for a in allowlist_paths():
-        if n == a:
-            return True
-    return False
+    return _norm(path) in _compiled_protection()[1]
 
 
 def is_protected(path: str) -> bool:
     """是否位于保护前缀之下(且未被精确豁免)。
 
     注意:被保护的是**目录**,所以对目录里的文件同样生效。
+    前缀里的变量解析不出来时按 fail-closed 处理:宁可保护,不误删。
     """
-    if is_allowlisted(path):
-        return False
     n = _norm(path)
-    for prefix in protect_prefixes():
-        if n == prefix or n.startswith(prefix + "/"):
+    prefixes, allow = _compiled_protection()
+    if n in allow:
+        return False
+    for head, tail in prefixes:
+        if head is None:
+            if _matches_unresolved_tail(n, tail):
+                return True
+        elif n == head or n.startswith(head + "/"):
             return True
     return False
 

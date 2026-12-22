@@ -80,7 +80,8 @@ class FindSamePage(tk.Frame):
 
         hint = HintLabel(
             self, self.core,
-            "说明：基于文件内容（大小 + MD5）比对，与文件名无关；删除默认移入回收站，可恢复。",
+            "说明：基于文件内容（大小 + MD5）比对，与文件名无关；"
+            f"删除将{self.core.delete_action_text()}（删除策略见「设置 → 删除方式」）。",
         )
         hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.SM, 0))
 
@@ -310,30 +311,25 @@ class FindSamePage(tk.Frame):
         if not unique_paths:
             self.log_fn("[比对] 请先选择要删除的文件", "warn")
             return
+        action = self.core.delete_action_text()
         preview = "\n".join(unique_paths[:10])
         more = f"\n... 以及另外 {len(unique_paths) - 10} 个文件" if len(unique_paths) > 10 else ""
         if not messagebox.askyesno(
             "确认删除",
-            f"将以下 {len(unique_paths)} 个文件移入回收站？\n\n{preview}{more}",
+            f"将以下 {len(unique_paths)} 个文件{action}？\n\n{preview}{more}",
             parent=self,
         ):
             return
 
-        removed = set()
-        failed = 0
-        for path in unique_paths:
-            try:
-                ok = self.core.move_to_recycle_bin(path)
-            except Exception:
-                ok = False
-            if ok:
-                removed.add(path)
-            else:
-                failed += 1
-        if failed:
-            self.log_fn(f"[比对] {failed} 个文件移入回收站失败", "warn")
+        # 统一删除入口：策略(回收站/永久)与保护名单都由引擎决定
+        stats = self.core.delete_paths(unique_paths)
+        if stats["errors"]:
+            self.log_fn(f"[比对] {stats['errors']} 个文件删除失败", "warn")
+        if stats["skipped"]:
+            self.log_fn(f"[比对] {stats['skipped']} 个文件命中保护名单，已跳过", "warn")
+        removed = {path for path in unique_paths if not os.path.exists(path)}
         if removed:
-            self.log_fn(f"[比对] 已移入回收站 {len(removed)} 个文件", "ok")
+            self.log_fn(f"[比对] 已{action} {len(removed)} 个文件", "ok")
             self.results = [
                 pair for pair in self.results
                 if pair[0] not in removed and pair[1] not in removed

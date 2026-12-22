@@ -937,7 +937,7 @@ class FolderSyncPage(tk.Frame):
         self._on_compare()
 
     def _ctx_delete(self):
-        """删除选中项（移入回收站）。"""
+        """删除选中项（走引擎统一删除入口，默认回收站）。"""
         nodes = self._selected_nodes()
         if not nodes:
             return
@@ -948,9 +948,10 @@ class FolderSyncPage(tk.Frame):
                 targets.append((node, path))
         if not targets:
             return
+        action = self.core.delete_action_text()
         if not messagebox.askyesno(
             "确认删除",
-            f"将把 {len(targets)} 项移入回收站：\n"
+            f"将把 {len(targets)} 项{action}：\n"
             + "\n".join(f"· {n.name}" for n, _p in targets[:10])
             + ("\n…" if len(targets) > 10 else "")
             + "\n\n删除后会自动重新比较。是否继续？",
@@ -958,18 +959,13 @@ class FolderSyncPage(tk.Frame):
         ):
             return
 
-        ok = fail = 0
-        for _node, path in targets:
-            try:
-                if self.core.move_to_recycle_bin(path):
-                    ok += 1
-                else:
-                    fail += 1
-            except Exception as exc:
-                fail += 1
-                self.log_fn(f"[删除] 失败: {path}: {exc}", "err")
-        self.log_fn(f"[删除] 完成: 移入回收站 {ok} 项" + (f"，失败 {fail} 项" if fail else ""),
-                    "ok" if not fail else "warn")
+        stats = self.core.delete_paths([path for _node, path in targets])
+        self.log_fn(
+            f"[删除] 完成: 已{action} {stats['ok']} 项"
+            + (f"，失败 {stats['errors']} 项" if stats["errors"] else "")
+            + (f"，跳过(受保护) {stats['skipped']} 项" if stats["skipped"] else ""),
+            "ok" if not stats["errors"] else "warn",
+        )
         self._on_compare()
 
     def _ctx_ignore(self):
@@ -1029,7 +1025,8 @@ class FolderSyncPage(tk.Frame):
             delete_root = target if mode == "a_to_b" else source
             if not messagebox.askyesno(
                 "确认同步删除",
-                f"将把 {delete_root} 中源目录不存在的多余文件和空文件夹移入回收站。\n\n"
+                f"将把 {delete_root} 中源目录不存在的多余文件和空文件夹"
+                f"{self.core.delete_action_text()}。\n\n"
                 "含忽略文件、新文件或删除失败项的文件夹会保留，不会整目录强制删除。\n"
                 "是否继续？",
                 parent=self,
@@ -1061,11 +1058,17 @@ class FolderSyncPage(tk.Frame):
         ).start()
 
     def _recycle_for_sync(self, path, is_dir):
-        """同步删除只进回收站；失败时保留，不做永久删除回退。"""
+        """同步删除走引擎统一删除入口；失败时保留，不做永久删除回退。"""
         try:
-            return bool(self.core.move_to_recycle_bin(path))
+            result = self.core.delete_path(path)
+            if not result.get("ok"):
+                self._log_queue.put(
+                    f"[同步] 删除未成功，已保留: {path}: "
+                    f"{result.get('reason') or '未知原因'}"
+                )
+            return bool(result.get("ok"))
         except Exception as exc:
-            self._log_queue.put(f"[同步] 移入回收站失败，已保留: {path}: {exc}")
+            self._log_queue.put(f"[同步] 删除失败，已保留: {path}: {exc}")
             return False
 
     def _worker(self, source, target, mode, sync_delete, ignore):

@@ -64,7 +64,12 @@ class SyncEngine:
         self._delete_callback = callback
 
     def _delete_path(self, path: str, is_dir: bool) -> bool:
-        """删除文件或空目录；外部回调可将路径移入回收站。"""
+        """删除文件或空目录;外部回调可覆盖删除方式。
+
+        没有回调时走引擎的统一删除入口 cleaner.delete_path —— 默认把目标
+        移入回收站(可恢复),永久删除只能在设置里显式开启,保护名单在入口内
+        强制校验。这里不做 os.remove 兜底,避免绕过删除策略。
+        """
         if self._delete_callback is not None:
             try:
                 return bool(self._delete_callback(path, is_dir))
@@ -72,15 +77,16 @@ class SyncEngine:
                 self._log_message(f"删除失败: {path}: {exc}", "error")
                 return False
         try:
-            if is_dir:
-                os.rmdir(path)
-            elif os.path.isfile(path):
-                os.remove(path)
-            else:
-                return False
-            return True
-        except OSError as exc:
-            self._log_message(f"删除失败: {path}: {exc}", "warning")
+            from cleaner import delete_path
+            result = delete_path(path)
+            if not result.get("ok"):
+                self._log_message(
+                    f"删除未成功: {path}: {result.get('reason') or '未知原因'}",
+                    "warning",
+                )
+            return bool(result.get("ok"))
+        except Exception as exc:
+            self._log_message(f"删除失败: {path}: {exc}", "error")
             return False
     
     def stop(self) -> None:
