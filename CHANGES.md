@@ -244,3 +244,22 @@
 - 验证：`tests/test_all.py` 72 项；`tests/test_functional.py` 98 项；`tests/test_machine_profile.py` 35 项；`tests/test_folder_compare.py` 27 项；`tests/test_dir_compare.py` 46 项；GUI 冒烟通过（统计正确、展开全部、显示全部/仅差异切换、目录递归复制）。
 
 
+## 12. P0 缺陷修复（第 1 批，2026-12-24）
+
+| 缺陷 | 修复 |
+|---|---|
+| 垃圾清理用 `unlink()` / `rmtree()` 永久删除，与「删除默认移入回收站，可恢复」的界面承诺不一致 | 新增**统一删除入口** `cleaner.delete_path` / `delete_paths`：默认走系统回收站（`SHFileOperationW` + `FOF_ALLOWUNDO`），永久删除仅在设置里显式开启；入口内强制校验 `PROTECTED_NAMES` + `is_protected_path` + 用户白名单，调用方不可绕过；垃圾清理、大文件、文件夹大小、重复文件、文件夹比较、`file_sync` 同步删除全部改走该入口；设置页新增「删除方式」切换，概览 / 相同文件比对 / 各确认弹窗的文案随策略同步 |
+| `%ROAMING%` 未定义，导致 7 条保护前缀与 6 个本机清理项静默失效 | `machine_profile.ENV_ALIASES` 把 `%ROAMING%` 显式映射到 `%APPDATA%`；`cleaner.expand_path` / `expand_glob` 统一走 `machine_profile.expand`；变量解析失败时保护判定 **fail-closed**（按路径尾巴匹配，宁可保护不删）；设置页与 `--profile` 输出会提示未解析前缀 |
+| 「同时清空回收站」死锁：先 `after(0, ...)` 再创建 `_rb_event`，后台线程可能永久 `wait` | 抽出 `CleanerTab._request_recycle_empty`：**先**建 `threading.Event` 再调度 `after(0, ...)`，等待带超时（`_RB_CONFIRM_TIMEOUT`），超时记日志后继续，保证 `finally` 里的 `_clean_done` 一定执行 |
+
+### 涉及文件
+- `cleaner.py`：统一删除入口（`delete_path` / `delete_paths` / `set_delete_mode` / `get_delete_mode` / `delete_action_text`）、`safe_remove_dir(skip=...)` 子项过滤、清理器改走入口、回收站确认等待修复
+- `machine_profile.py`：`ENV_ALIASES` / `resolve_var` / `expand_vars` / `unresolved_prefixes` / 保护前缀预展开缓存与 fail-closed 匹配
+- `file_sync.py`：同步删除默认走统一入口（不再 `os.remove` 兜底）
+- `ui/pages/settings.py`、`ui/pages/overview.py`、`ui/pages/find_same.py`、`ui/pages/folder_sync.py`、`ui/app.py`：文案与策略对齐、删除方式开关、`config.json` 读-改-写避免覆盖其它设置
+- `tests/test_p0_fixes.py`：新增 66 项断言
+- `README.md` / `DESIGN.md`：删除策略与变量展开说明同步
+
+### 测试
+- 新增 `tests/test_p0_fixes.py`：66 项全通过
+- 现有套件通过数不变（`test_all` 68/72、`test_functional` 94/96、`test_machine_profile` 30/35、`test_folder_compare` 27、`test_dir_compare` 46/46）；失败项与改动前完全一致，均为 Linux 沙箱缺少 Windows `ctypes.windll` / 回收站 API / tkinter 真实控件所致

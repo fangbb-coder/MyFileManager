@@ -4697,6 +4697,7 @@ class CleanerTab:
                           for t in selected_targets)
         msg = f"将清理 {len(selected)} 个项目,预计可释放 {human_size(total_freed)}。\n\n"
         msg += f"目标磁盘: {drive} 盘\n"
+        msg += f"删除方式: {delete_action_text()}\n"
         if local:
             names = "、".join(t["name"] for t in local[:3])
             more = f"等 {len(local)} 个" if len(local) > 3 else ""

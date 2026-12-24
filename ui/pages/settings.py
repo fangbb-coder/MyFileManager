@@ -76,6 +76,17 @@ class SettingsPage(tk.Frame):
         machine_count = len(getattr(core, "MACHINE_TARGET_IDS", []) or [])
 
         self._info_row(safe_card.body, "保护路径", f"{prefix_count} 条前缀", WC.TEXT)
+        try:
+            unresolved = core._mp.unresolved_prefixes()
+        except Exception:
+            unresolved = []
+        if unresolved:
+            HintLabel(
+                safe_card.body, self.core,
+                f"注意：{len(unresolved)} 条保护前缀含未解析变量，"
+                "已按「宁可保护不删」处理（fail-closed）。",
+                bg=WC.CARD, fg=WC.ORANGE,
+            ).pack(fill=tk.X, pady=(tokens.XS, 0))
         self._info_row(safe_card.body, "精确豁免", f"{allow_count} 条", WC.TEXT)
         self._info_row(safe_card.body, "本机优化项", f"{machine_count} 个", WC.TEXT)
         self.delete_mode_lbl = self._info_row(
