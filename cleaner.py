@@ -2308,28 +2308,93 @@ def move_to_recycle_bin_batch(paths: list) -> tuple:
 # ====================== 统一删除入口 ======================
 # 背景:界面承诺「删除默认移入回收站,可恢复」,但早期引擎用的是
 # Path.unlink() / shutil.rmtree() —— 那是永久删除,承诺与行为不一致。
-# 现在所有清理/删除动作(垃圾清理、大文件、重复文件、文件夹比较、
-# file_sync 同步删除)都必须走 delete_path / delete_paths:
+# 现在全仓库只有这一个删除入口:
 #
-#   * 默认 DELETE_MODE_TRASH → Windows 原生 SHFileOperationW + FOF_ALLOWUNDO,
-#     文件进回收站,可恢复
-#   * DELETE_MODE_PERMANENT → 只有用户在设置里显式开启才会永久删除
-#   * 保护名单(machine_profile 保护前缀 + 用户白名单 + PROTECTED_NAMES)
-#     在入口内部强制校验,调用方无法绕过
-#   * 非 Windows 平台没有系统回收站:记一次告警后按永久删除执行
-#     (这是平台限制,不是策略;本工具只在 Windows 上提供回收站删除)
+#   delete_one(path, *, policy, ctx)   /   delete_many(paths, *, policy, ctx)
+#
+#   * 默认 DeletePolicy.RECYCLE → SHFileOperationW + FOF_ALLOWUNDO,进回收站
+#   * DeletePolicy.PURGE → 只有用户在当前会话显式选择才会永久删除
+#   * 保护名单(PROTECTED_NAMES / 本机保护前缀 / 用户白名单)在入口内强制校验,
+#     不提供 force / 空 whitelist 之类的绕过口子
+#   * 盘符根 / 网络共享根 / 系统关键目录一律拒绝
+#   * 保护判定抛异常 → 按受保护处理(fail-closed)
+#   * 非 Windows 没有系统回收站:记一次告警后按永久删除执行(平台限制)
 
-DELETE_MODE_TRASH = "trash"
-DELETE_MODE_PERMANENT = "permanent"
+DELETE_MODE_TRASH = "recycle"
+DELETE_MODE_PERMANENT = "purge"
 DELETE_MODES = (DELETE_MODE_TRASH, DELETE_MODE_PERMANENT)
 
-# 命中保护名单的拒绝原因:调用方据此归类为「跳过」而不是「失败」
-_PROTECT_SKIP_REASONS = frozenset({"系统保护文件名", "本机保护前缀", "白名单"})
 
+class DeletePolicy(str, Enum):
+    """删除策略。缺省一律 RECYCLE(回收站),PURGE 需显式传入。"""
+
+    RECYCLE = "recycle"
+    PURGE = "purge"
+
+
+# 命中保护名单的拒绝原因:调用方据此归类为「跳过(受保护)」而不是「失败」
+_PROTECT_SKIP_REASONS = frozenset({
+    "系统保护文件名", "本机保护前缀", "白名单", "保护判定失败(保守)",
+    "盘符根目录", "网络共享根目录", "系统关键目录",
+})
+
+# 会话内删除策略:每次启动都从回收站开始,永久删除不跨会话记忆
+# (标准 §1.2.2:不得记忆为持久默认值)。
 _DELETE_MODE = DELETE_MODE_TRASH
-_DELETE_MODE_LOADED = False
 _TRASH_WARNED = False
 _WHITELIST_CACHE = {"whitelist": None, "sig": None}
+
+# 系统关键目录:等于这些目录、或位于其子树下的路径一律拒绝删除
+_SYSTEM_DIR_KEYS = ("windows", "windows/system32", "windows/syswow64",
+                    "program files", "program files (x86)", "programdata")
+# 子树全禁的目录(Windows/Temp、Prefetch 等是真垃圾,不在禁列)
+_SYSTEM_SUBTREE_KEYS = ("windows/system32", "windows/syswow64",
+                        "program files", "program files (x86)", "programdata")
+
+
+@dataclass
+class DeleteResult:
+    """单条删除结果(标准 §1.1)。
+
+    method: recycle(移入回收站) / purge(永久删除) / skipped(未执行) /
+            blocked(被保护或硬规则拒绝)
+    freed:  仅 PURGE 成功且回读确认后填实际字节
+    recycled: RECYCLE 成功时移入回收站的字节数(不计入「释放空间」)
+    """
+
+    path: str
+    ok: bool
+    method: str
+    freed: int = 0
+    recycled: int = 0
+    removed: int = 0
+    skipped: int = 0
+    errors: int = 0
+    reason: str = ""
+
+    def as_dict(self) -> dict:
+        """兼容旧调用方的 dict 视图(delete_path / delete_paths 用)。"""
+        return {
+            "ok": self.ok, "method": self.method, "mode": self.method,
+            "removed": self.removed, "freed": self.freed,
+            "recycled": self.recycled, "skipped": self.skipped,
+            "errors": self.errors, "reason": self.reason,
+        }
+
+
+@dataclass
+class DeleteContext:
+    """删除上下文(标准 §1.1):白名单/档案/盘符/演练/日志回调。
+
+    whitelist 只是**追加**保护项:入口内部始终再并上用户实际配置的白名单,
+    因此传 {} 或 None 都不可能削弱保护。
+    """
+
+    whitelist: dict = None
+    profile: object = None
+    drive: str = None
+    dry_run: bool = False
+    log: object = None
 
 
 def trash_supported() -> bool:
@@ -2337,70 +2402,45 @@ def trash_supported() -> bool:
     return sys.platform == "win32"
 
 
-def _config_file() -> Path:
-    return _APP_DIR / "config.json"
-
-
-def _read_app_config() -> dict:
-    """读应用配置(与主题共用 config.json)。失败返回空 dict。"""
-    try:
-        cfg = _config_file()
-        if cfg.exists():
-            data = json.loads(cfg.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except Exception as e:
-        _logger.warning("读配置失败: %s", e)
-    return {}
-
-
-def _update_app_config(patch: dict) -> None:
-    """读-改-写,只覆盖 patch 里的键(避免把 theme 等其它配置抹掉)。"""
-    data = _read_app_config()
-    data.update(patch)
-    try:
-        _config_file().parent.mkdir(parents=True, exist_ok=True)
-        _config_file().write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8",
+def _note_trash_unavailable() -> None:
+    """非 Windows 平台没有回收站:只告警一次,避免刷日志。"""
+    global _TRASH_WARNED
+    if not _TRASH_WARNED:
+        _TRASH_WARNED = True
+        _logger.warning(
+            "当前平台(%s)没有系统回收站,删除将直接永久删除", sys.platform,
         )
-    except Exception as e:
-        _logger.warning("写配置失败: %s", e)
-
-
-def load_delete_mode_pref() -> str:
-    """从配置读删除策略;缺失/非法一律回落到回收站。"""
-    value = str(_read_app_config().get("delete_mode", "") or "").strip().lower()
-    return value if value in DELETE_MODES else DELETE_MODE_TRASH
 
 
 def get_delete_mode() -> str:
-    """当前删除策略(首次调用时从配置读入)。"""
-    global _DELETE_MODE, _DELETE_MODE_LOADED
-    if not _DELETE_MODE_LOADED:
-        _DELETE_MODE = load_delete_mode_pref()
-        _DELETE_MODE_LOADED = True
+    """当前会话的删除策略。每次启动都是回收站,不继承上次的永久删除。"""
     return _DELETE_MODE
 
 
 def set_delete_mode(mode: str) -> str:
-    """设置删除策略并持久化。永久删除必须由用户显式选择。"""
-    global _DELETE_MODE, _DELETE_MODE_LOADED
+    """切换**当前会话**的删除策略。
+
+    按标准 §1.2.2,永久删除不得成为持久默认值:这里只改内存,
+    不写配置文件 —— 下次启动仍从回收站开始,用户必须重新显式选择。
+    """
+    global _DELETE_MODE
     value = str(mode or "").strip().lower()
     if value not in DELETE_MODES:
         raise ValueError(f"未知删除策略: {mode!r}(可选 {list(DELETE_MODES)})")
     _DELETE_MODE = value
-    _DELETE_MODE_LOADED = True
-    _update_app_config({"delete_mode": value})
-    _logger.info("删除策略切换为 %s", value)
+    if value == DELETE_MODE_PERMANENT:
+        _logger.warning("删除策略切换为永久删除(仅本次会话有效,重启后回到回收站)")
+    else:
+        _logger.info("删除策略切换为移入回收站")
     return value
 
 
 def delete_action_text(mode: str = None) -> str:
     """给界面用的删除动作文案,必须与真实行为一致。"""
-    value = (mode or get_delete_mode()).strip().lower()
+    value = str(mode or get_delete_mode()).strip().lower()
     if value == DELETE_MODE_PERMANENT:
-        return "永久删除"
-    return "移入回收站" if trash_supported() else "永久删除"
+        return "永久删除（不可恢复）"
+    return "移入回收站（可恢复）" if trash_supported() else "永久删除（当前平台无回收站）"
 
 
 def _cached_whitelist() -> dict:
@@ -2418,41 +2458,100 @@ def _cached_whitelist() -> dict:
     return wl
 
 
-def delete_block_reason(path: str, whitelist: dict = None) -> str:
-    """统一删除入口的保护校验:返回拒绝原因,空串表示允许删除。
+def _entry_whitelist(extra: dict = None) -> dict:
+    """入口内实际使用的白名单 = 用户配置 ∪ 调用方追加项。
 
-    这一层是**强制**的:即使调用方已经自己筛过一遍,
-    入口也会再校验一次,保证保护名单不可绕过。
+    只做并集,不做替换 —— 传空 dict 无法把保护项「洗掉」。
     """
-    if not path:
+    base = _cached_whitelist() or {}
+    if not extra:
+        return base
+    merged = {
+        "extensions": list(base.get("extensions", [])),
+        "path_prefixes": list(base.get("path_prefixes", [])),
+    }
+    for key in ("extensions", "path_prefixes"):
+        for item in (extra or {}).get(key, []) or []:
+            if item not in merged[key]:
+                merged[key].append(item)
+    return merged
+
+
+def _norm_key(path: str) -> str:
+    """删除入口的路径规范化(小写 + 正斜杠 + 去掉多余分隔符)。"""
+    s = str(path or "").replace("\\", "/")
+    s = re.sub(r"/+", "/", s).rstrip("/")
+    return s.lower()
+
+
+def _system_dir_keys() -> tuple:
+    """系统关键目录的规范化键(含 %SystemDrive% / %ProgramFiles% 展开值)。"""
+    keys = list(_SYSTEM_DIR_KEYS)
+    for raw in (r"%SystemDrive%\Windows", r"%SystemDrive%\Windows\System32",
+                r"%PROGRAMFILES%", r"%PROGRAMDATA%"):
+        expanded = _norm_key(_mp.expand(raw))
+        if "%" not in expanded and expanded and expanded not in keys:
+            keys.append(expanded.lstrip("/") if expanded.startswith("/") else expanded)
+    return tuple(keys)
+
+
+def _hard_block_reason(path: str) -> str:
+    """空路径 / 盘符根 / 网络共享根 / 系统关键目录 → 拒绝(标准 §1.3 步骤 2)。"""
+    key = _norm_key(path)
+    if not key:
         return "空路径"
-    p = Path(path)
-    if p.name.lower() in PROTECTED_NAMES:
-        return "系统保护文件名"
-    if is_protected_path(str(p)):
-        return "本机保护前缀"
-    wl = _cached_whitelist() if whitelist is None else whitelist
-    if is_whitelisted(str(p), wl or {}):
-        return "白名单"
+    if re.fullmatch(r"[a-z]:", key):
+        return "盘符根目录"
+    if re.fullmatch(r"//[^/]+/[^/]+", key):
+        return "网络共享根目录"
+    for dir_key in _system_dir_keys():
+        if key == dir_key:
+            return "系统关键目录"
+    for dir_key in _system_dir_keys():
+        if dir_key.split("/")[-1] not in ("windows",) and key.startswith(dir_key + "/"):
+            return "系统关键目录"
+    for subtree in _SYSTEM_SUBTREE_KEYS:
+        for dir_key in _system_dir_keys():
+            if dir_key.endswith(subtree) and key.startswith(dir_key + "/"):
+                return "系统关键目录"
     return ""
 
 
-def _resolve_delete_mode(mode: str = None) -> str:
-    value = str(mode or get_delete_mode()).strip().lower()
+def delete_block_reason(path: str, whitelist: dict = None) -> str:
+    """统一删除入口的保护校验:返回拒绝原因,空串表示允许删除。
+
+    这一层是**强制**的:即使调用方已经自己筛过一遍,入口也会再校验一次,
+    保证保护名单不可绕过。任何一步抛异常都按「受保护」返回(fail-closed)。
+    """
+    try:
+        if not path:
+            return "空路径"
+        hard = _hard_block_reason(path)
+        if hard:
+            return hard
+        p = Path(path)
+        if p.name.lower() in PROTECTED_NAMES:
+            return "系统保护文件名"
+        if is_protected_path(str(p)):
+            return "本机保护前缀"
+        wl = _entry_whitelist(whitelist)
+        if is_whitelisted(str(p), wl or {}):
+            return "白名单"
+        return ""
+    except Exception as e:
+        _logger.warning("保护判定异常,按受保护处理 path=%s: %s", path, e)
+        return "保护判定失败(保守)"
+
+
+def _resolve_policy(policy=None) -> str:
+    """把 DeletePolicy / 字符串 / None 统一成值字符串,非法值按回收站处理。"""
+    if isinstance(policy, DeletePolicy):
+        return policy.value
+    value = str(policy or get_delete_mode()).strip().lower()
     if value not in DELETE_MODES:
-        _logger.warning("未知删除策略 %r,按回收站处理", mode)
-        value = DELETE_MODE_TRASH
+        _logger.warning("未知删除策略 %r,按回收站处理", policy)
+        return DELETE_MODE_TRASH
     return value
-
-
-def _note_trash_unavailable() -> None:
-    """非 Windows 平台没有回收站:只告警一次,避免刷日志。"""
-    global _TRASH_WARNED
-    if not _TRASH_WARNED:
-        _TRASH_WARNED = True
-        _logger.warning(
-            "当前平台(%s)没有系统回收站,删除将直接永久删除", sys.platform,
-        )
 
 
 def _path_size(path: Path) -> int:
@@ -2463,7 +2562,7 @@ def _path_size(path: Path) -> int:
 
 
 def _tree_stats(path: Path) -> tuple:
-    """移入回收站前估算目录内的文件数与总字节(用于报告「删了多少」)。"""
+    """统计目录内的文件数与总字节(仅用于展示,不作为「已释放」)。"""
     files = 0
     total = 0
     for root, _dirs, names in os.walk(str(path), onerror=lambda _e: None):
@@ -2476,160 +2575,261 @@ def _tree_stats(path: Path) -> tuple:
     return files, total
 
 
-def delete_path(path, *, mode: str = None, whitelist: dict = None,
-                onerror=None) -> dict:
-    """**唯一删除入口** —— 删除单个文件或目录(目录递归)。
+def _protected_children(target: Path, whitelist: dict) -> list:
+    """目录内命中了保护名单的子项(回收站模式据此改为逐项删除)。"""
+    hits = []
+    for root, _dirs, names in os.walk(str(target), onerror=lambda _e: None):
+        for name in names:
+            child = os.path.join(root, name)
+            if delete_block_reason(child, whitelist):
+                hits.append(child)
+    return hits
 
-    返回 dict:
-      ok      是否成功
-      mode    实际使用的策略("trash" / "permanent")
-      removed 删除的文件数(目录按内部文件数计)
-      freed   释放字节数
-      skipped 因保护名单被跳过的子项数
-      reason  失败/拒绝原因(成功为空串)
+
+def _prune_empty_dirs(target: Path) -> None:
+    """自底向上删掉空目录。
+
+    回收站模式下空目录直接 rmdir —— 空目录进回收站没有意义,
+    标准 §1.2 明确允许(r「空目录清理紧跟所在操作的策略」)。
+    非空目录(还有受保护子项)会被系统拒绝,自然保留。
     """
-    result = {"ok": False, "mode": "", "removed": 0, "freed": 0,
-              "skipped": 0, "reason": ""}
-    reason = delete_block_reason(str(path) if path else "", whitelist)
-    if reason:
-        result["reason"] = reason
-        _logger.info("拒绝删除(受保护) path=%s reason=%s", path, reason)
-        return result
-    target = Path(path)
-    if not target.exists() and not target.is_symlink():
-        result["reason"] = "路径不存在"
-        return result
-    use_mode = _resolve_delete_mode(mode)
-    if use_mode == DELETE_MODE_TRASH and not trash_supported():
-        _note_trash_unavailable()
-        use_mode = DELETE_MODE_PERMANENT
-    result["mode"] = use_mode
-    try:
-        if use_mode == DELETE_MODE_TRASH:
-            is_dir = target.is_dir() and not target.is_symlink()
-            removed, freed = _tree_stats(target) if is_dir else (1, _path_size(target))
-            if move_to_recycle_bin(str(target)):
-                result.update(ok=True, removed=removed, freed=freed)
+    for root, _dirs, _names in os.walk(str(target), topdown=False):
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass
+
+
+def _recycle_tree(target: Path, whitelist: dict) -> dict:
+    """回收站模式删目录:先筛出未受保护的子项批量入回收站,再清理空目录。"""
+    stats = {"removed": 0, "recycled": 0, "skipped": 0, "errors": 0}
+    files = []
+    for root, _dirs, names in os.walk(str(target), onerror=lambda _e: None):
+        for name in names:
+            child = os.path.join(root, name)
+            if delete_block_reason(child, whitelist):
+                stats["skipped"] += 1
+                continue
+            files.append(child)
+    if files:
+        sizes = {f: _path_size(Path(f)) for f in files}
+        _ok, failed = move_to_recycle_bin_batch(files)
+        failed_set = {str(f) for f in failed}
+        for f in files:
+            if f in failed_set:
+                stats["errors"] += 1
             else:
-                result["reason"] = "移入回收站失败"
-            return result
-        # 永久删除:仅显式启用时走到这里
-        if target.is_dir() and not target.is_symlink():
-            skipped = [0]
+                stats["removed"] += 1
+                stats["recycled"] += sizes[f]
+    _prune_empty_dirs(target)
+    return stats
 
-            def _skip(child) -> bool:
-                blocked = delete_block_reason(str(child), whitelist)
-                if blocked:
-                    skipped[0] += 1
-                    return True
-                return False
 
-            removed, freed = safe_remove_dir(target, skip=_skip, onerror=onerror)
-            result.update(ok=True, removed=removed, freed=freed,
-                          skipped=skipped[0])
-        else:
+def _purge_tree(target: Path, whitelist: dict) -> dict:
+    """永久删除目录:逐文件校验保护名单,只统计真正删掉的字节。"""
+    stats = {"removed": 0, "freed": 0, "skipped": 0, "errors": 0}
+    for root, _dirs, names in os.walk(str(target), onerror=lambda _e: None):
+        for name in names:
+            child = Path(root) / name
+            if delete_block_reason(str(child), whitelist):
+                stats["skipped"] += 1
+                continue
+            size = _path_size(child)
+            if safe_remove_file(child):
+                stats["removed"] += 1
+                stats["freed"] += size
+            else:
+                stats["errors"] += 1
+                _logger.warning("永久删除失败 path=%s hint=%s",
+                                child, locked_app_hint(str(child)))
+    _prune_empty_dirs(target)
+    return stats
+
+
+def delete_one(path, *, policy=None, ctx=None) -> DeleteResult:
+    """**唯一删除入口** —— 删单个文件或目录(目录递归)。
+
+    policy: DeletePolicy.RECYCLE(默认) / DeletePolicy.PURGE
+    ctx:    DeleteContext(白名单/档案/盘符/dry_run/日志回调)
+    """
+    if not isinstance(ctx, DeleteContext):
+        ctx = DeleteContext()
+    raw = str(path) if path else ""
+    res = DeleteResult(path=raw, ok=False, method="blocked")
+    reason = delete_block_reason(raw, ctx.whitelist)
+    if reason:
+        res.reason = reason
+        res.method = "blocked"
+        _logger.info("拒绝删除(受保护) path=%s reason=%s", raw, reason)
+        return res
+    target = Path(raw)
+    if not target.exists() and not target.is_symlink():
+        res.method = "skipped"
+        res.reason = "路径不存在"
+        return res
+
+    use_policy = _resolve_policy(policy)
+    if use_policy == DELETE_MODE_TRASH and not trash_supported():
+        _note_trash_unavailable()
+        use_policy = DELETE_MODE_PERMANENT
+    res.method = use_policy
+    wl = ctx.whitelist
+    is_dir = target.is_dir() and not target.is_symlink()
+    try:
+        if use_policy == DELETE_MODE_TRASH:
+            if ctx.dry_run:
+                files, total = _tree_stats(target) if is_dir else (1, _path_size(target))
+                res.update_ok = None
+                res.ok, res.removed, res.recycled = True, files, total
+                res.reason = "dry-run"
+                return res
+            if is_dir:
+                hits = _protected_children(target, wl)
+                if hits:
+                    # 目录里混着受保护文件:整目录不能进回收站,
+                    # 改成逐项处理,受保护子项保留并计入 skipped。
+                    _logger.info("目录含受保护子项,改为逐项移入回收站: %s(%d 项受保护)",
+                                 target, len(hits))
+                    stats = _recycle_tree(target, wl)
+                    res.ok = stats["errors"] == 0
+                    res.removed = stats["removed"]
+                    res.recycled = stats["recycled"]
+                    res.skipped = stats["skipped"]
+                    res.errors = stats["errors"]
+                    res.reason = "" if res.ok else "部分文件移入回收站失败"
+                    return res
+                files, total = _tree_stats(target)
+                if move_to_recycle_bin(str(target)):
+                    res.ok, res.removed, res.recycled = True, files, total
+                else:
+                    res.reason = "移入回收站失败"
+                return res
             size = _path_size(target)
-            ok = safe_remove_file(target)
-            result.update(ok=ok, removed=1 if ok else 0,
-                          freed=size if ok else 0,
-                          reason="" if ok else "永久删除失败")
-        return result
+            if move_to_recycle_bin(str(target)):
+                res.ok, res.removed, res.recycled = True, 1, size
+            else:
+                res.reason = "移入回收站失败"
+            return res
+
+        # ---- 永久删除:仅用户显式选择时走到这里 ----
+        if ctx.dry_run:
+            files, total = _tree_stats(target) if is_dir else (1, _path_size(target))
+            res.ok, res.removed, res.freed = True, files, total
+            res.reason = "dry-run"
+            return res
+        if is_dir:
+            stats = _purge_tree(target, wl)
+            res.ok = stats["errors"] == 0
+            res.removed = stats["removed"]
+            res.freed = stats["freed"]
+            res.skipped = stats["skipped"]
+            res.errors = stats["errors"]
+            res.reason = "" if res.ok else "部分文件永久删除失败"
+            return res
+        size = _path_size(target)
+        ok = safe_remove_file(target)
+        res.ok = ok
+        res.removed = 1 if ok else 0
+        res.freed = size if ok else 0
+        res.reason = "" if ok else "永久删除失败"
+        return res
     except Exception as e:
-        result["reason"] = f"删除异常: {e}"
-        _logger.warning("delete_path 异常 path=%s: %s", path, e)
-        return result
+        res.ok = False
+        res.reason = f"删除异常: {e}"
+        res.errors += 1
+        _logger.warning("delete_one 异常 path=%s: %s", raw, e)
+        return res
+
+
+def delete_many(paths, *, policy=None, ctx=None) -> list:
+    """**唯一删除入口(批量)** —— 返回逐条 DeleteResult(聚合由调用方做)。"""
+    ctx = ctx if isinstance(ctx, DeleteContext) else DeleteContext()
+    use_policy = _resolve_policy(policy)
+    items = [str(p) for p in (paths or []) if p]
+    results = []
+    if not items:
+        return results
+
+    # 回收站模式 + 纯文件:一次 SHFileOperationW 处理全部路径(快 10x+)
+    if use_policy == DELETE_MODE_TRASH and trash_supported() and not ctx.dry_run:
+        pending = []
+        for raw in items:
+            reason = delete_block_reason(raw, ctx.whitelist)
+            if reason:
+                results.append(DeleteResult(raw, False, "blocked", reason=reason))
+                continue
+            if not Path(raw).exists():
+                results.append(DeleteResult(raw, False, "skipped", reason="路径不存在"))
+                continue
+            pending.append(raw)
+        files = [p for p in pending if not Path(p).is_dir()]
+        dirs = [p for p in pending if Path(p).is_dir()]
+        if files:
+            sizes = {p: _path_size(Path(p)) for p in files}
+            _ok, failed = move_to_recycle_bin_batch(files)
+            failed_set = {str(f) for f in failed}
+            for p in files:
+                if p in failed_set:
+                    results.append(DeleteResult(p, False, "recycle",
+                                                reason="移入回收站失败", errors=1))
+                else:
+                    results.append(DeleteResult(p, True, "recycle",
+                                                removed=1, recycled=sizes[p]))
+        for d in dirs:
+            results.append(delete_one(d, policy=use_policy, ctx=ctx))
+        return results
+
+    for raw in items:
+        results.append(delete_one(raw, policy=use_policy, ctx=ctx))
+    return results
 
 
 def _merge_delete_stats(stats: dict, res: dict, path) -> None:
     """把单路径结果累加进批量统计。"""
-    if res["ok"]:
+    stats["blocked"] = stats.get("blocked", 0)
+    if res.get("ok"):
         stats["ok"] += 1
-        stats["removed"] += res["removed"]
-        stats["freed"] += res["freed"]
+        stats["removed"] += res.get("removed", 0)
+        stats["freed"] += res.get("freed", 0)
+        stats["recycled"] += res.get("recycled", 0)
         stats["skipped"] += res.get("skipped", 0)
-    elif res["reason"] in _PROTECT_SKIP_REASONS:
+        stats["errors"] += res.get("errors", 0)
+        return
+    reason = res.get("reason", "")
+    if reason in _PROTECT_SKIP_REASONS:
+        stats["skipped"] += 1
+        stats["blocked"] += 1
+    elif res.get("method") == "skipped":
         stats["skipped"] += 1
     else:
         stats["errors"] += 1
         stats["failed"].append(str(path))
 
 
+def delete_path(path, *, mode: str = None, whitelist: dict = None,
+                onerror=None) -> dict:
+    """兼容包装:单路径删除,返回 dict(内部统一走 delete_one)。
+
+    保留 `mode=` / `whitelist=` 旧签名是为了让既有调用方与测试平滑过渡;
+    语义与 delete_one 完全一致 —— whitelist 只增不减,不存在绕过硬保护的口子。
+    """
+    res = delete_one(path, policy=mode, ctx=DeleteContext(whitelist=whitelist))
+    return res.as_dict()
+
+
 def delete_paths(paths, *, mode: str = None, whitelist: dict = None,
                  workers: int = 8) -> dict:
-    """**唯一删除入口(批量)** —— 文件与目录可混在同一个列表里。
-
-    返回 dict:
-      ok      成功处理的路径数
-      removed 删除的文件数(目录按内部文件数计)
-      freed   释放字节数
-      skipped 受保护跳过的路径数
-      errors  失败路径数
-      failed  失败路径列表
-      mode    实际使用的策略
-    """
-    stats = {"ok": 0, "mode": "", "removed": 0, "freed": 0,
-             "skipped": 0, "errors": 0, "failed": []}
-    use_mode = _resolve_delete_mode(mode)
-    if use_mode == DELETE_MODE_TRASH and not trash_supported():
+    """兼容包装:批量删除,返回聚合 dict(内部统一走 delete_many)。"""
+    stats = {"ok": 0, "mode": "", "removed": 0, "freed": 0, "recycled": 0,
+             "skipped": 0, "blocked": 0, "errors": 0, "failed": []}
+    use_policy = _resolve_policy(mode)
+    if use_policy == DELETE_MODE_TRASH and not trash_supported():
         _note_trash_unavailable()
-        use_mode = DELETE_MODE_PERMANENT
-    stats["mode"] = use_mode
-
-    candidates = []
-    for raw in paths or []:
-        if not raw:
-            continue
-        reason = delete_block_reason(str(raw), whitelist)
-        if reason:
-            stats["skipped"] += 1
-            _logger.info("拒绝删除(受保护) path=%s reason=%s", raw, reason)
-            continue
-        target = Path(raw)
-        if not target.exists() and not target.is_symlink():
-            stats["errors"] += 1
-            stats["failed"].append(str(target))
-            continue
-        candidates.append(target)
-    if not candidates:
-        return stats
-
-    files = [p for p in candidates if not (p.is_dir() and not p.is_symlink())]
-    dirs = [p for p in candidates if p.is_dir() and not p.is_symlink()]
-
-    # 回收站模式 + 纯文件:一次 SHFileOperationW 处理全部路径(快 10x+)
-    if use_mode == DELETE_MODE_TRASH and files and not dirs:
-        sizes = {str(p): _path_size(p) for p in files}
-        _ok, failed = move_to_recycle_bin_batch([str(p) for p in files])
-        failed_set = {str(p) for p in failed}
-        for p in files:
-            if str(p) in failed_set:
-                stats["errors"] += 1
-                stats["failed"].append(str(p))
-            else:
-                stats["ok"] += 1
-                stats["removed"] += 1
-                stats["freed"] += sizes[str(p)]
-        return stats
-
-    if files:
-        if use_mode == DELETE_MODE_PERMANENT and len(files) > 50:
-            def _del(p):
-                return p, delete_path(p, mode=use_mode, whitelist=whitelist)
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                for p, res in ex.map(
-                    _del, files,
-                    chunksize=max(1, len(files) // max(1, workers * 4)),
-                ):
-                    _merge_delete_stats(stats, res, p)
-        else:
-            for p in files:
-                _merge_delete_stats(
-                    stats, delete_path(p, mode=use_mode, whitelist=whitelist), p,
-                )
-    for p in dirs:
-        _merge_delete_stats(
-            stats, delete_path(p, mode=use_mode, whitelist=whitelist), p,
-        )
+        use_policy = DELETE_MODE_PERMANENT
+    stats["mode"] = use_policy
+    for res in delete_many(paths, policy=use_policy,
+                           ctx=DeleteContext(whitelist=whitelist)):
+        _merge_delete_stats(stats, res.as_dict(), res.path)
     return stats
 
 

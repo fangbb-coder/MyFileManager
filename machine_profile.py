@@ -28,6 +28,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import re
@@ -89,8 +90,9 @@ def detect_machine() -> dict:
 # 这些路径下的东西**一律不动**。用 %VAR% 占位,跨用户/跨机器自动展开。
 #
 # 判断依据是「这里的东西删了会不可恢复」,而不是「这里看起来像缓存」。
-# 注:%ROAMING% 是历史写法,已在 ENV_ALIASES 里显式映射到 %APPDATA%;
-#    展开不出来的变量按 fail-closed 处理(宁可保护,不误删)。
+# 只用 Windows 标准变量(%APPDATA% / %LOCALAPPDATA% / %USERPROFILE%
+# / %TEMP% / %PROGRAMDATA% 等),未知变量在模块加载时直接报错;
+# 变量在本机解析不出来时按 fail-closed 处理(宁可保护,不误删)。
 
 PROTECT_PREFIXES = [
     # —— 用户文档与工作数据 ——
@@ -111,17 +113,17 @@ PROTECT_PREFIXES = [
     r"%LOCALAPPDATA%\MiniMax",
 
     # —— 看着像缓存、实际是数据 ——
-    r"%ROAMING%\Trae CN\ModularData",       # AI 对话历史 database.db(2.7 GB)
+    r"%APPDATA%\Trae CN\ModularData",       # AI 对话历史 database.db(2.7 GB)
     r"%LOCALAPPDATA%\JianyingPro\User Data\SupplysStore",  # 剪映素材库(1.1 GB)
-    r"%ROAMING%\kingsoft\office6",          # WPS 配置与文档自动备份
-    r"%ROAMING%\Tencent\WeChat\xwechat_files",
-    r"%ROAMING%\Tencent\xwechat\db_storage",  # 微信聊天记录
+    r"%APPDATA%\kingsoft\office6",          # WPS 配置与文档自动备份
+    r"%APPDATA%\Tencent\WeChat\xwechat_files",
+    r"%APPDATA%\Tencent\xwechat\db_storage",  # 微信聊天记录
 
     # —— 已安装的软件本体 ——
     r"%LOCALAPPDATA%\Programs",
-    r"%ROAMING%\npm",                       # 全局 npm 包(是已安装的工具,不是缓存)
-    r"%ROAMING%\Fagent",
-    r"%ROAMING%\clash_win",
+    r"%APPDATA%\npm",                       # 全局 npm 包(是已安装的工具,不是缓存)
+    r"%APPDATA%\Fagent",
+    r"%APPDATA%\clash_win",
     r"%USERPROFILE%\go\bin",                # 编译好的 go 工具
 
     # —— WinGet 便携版程序本体(2026-10-29 补)——
@@ -242,7 +244,7 @@ MACHINE_TARGETS = [
         "id": "machine_wps_addon_pool",
         "name": "WPS 组件下载池",
         "paths": [
-            r"%ROAMING%\kingsoft\wps_international\addons\pool",
+            r"%APPDATA%\kingsoft\wps_international\addons\pool",
         ],
         "level": "local",
         "desc": "WPS 下载过的组件安装包(约 10 GB,本机最大单项)。删除后 WPS 下次启动会按需重新下载",
@@ -251,7 +253,7 @@ MACHINE_TARGETS = [
         "id": "machine_wps_addon_data",
         "name": "WPS 插件本体",
         "paths": [
-            r"%ROAMING%\kingsoft\wps_international\addons\data",
+            r"%APPDATA%\kingsoft\wps_international\addons\data",
         ],
         "level": "caution",
         "desc": "已下载的 WPS 插件本体(约 3.5 GB)。删除后插件失效,WPS 会重新拉取",
@@ -260,9 +262,9 @@ MACHINE_TARGETS = [
         "id": "machine_tencent_xwechat",
         "name": "微信小程序插件包与运行组件",
         "paths": [
-            r"%ROAMING%\Tencent\xwechat\xplugin",
-            r"%ROAMING%\Tencent\xwechat\radium",
-            r"%ROAMING%\Tencent\WeChat\XPlugin",
+            r"%APPDATA%\Tencent\xwechat\xplugin",
+            r"%APPDATA%\Tencent\xwechat\radium",
+            r"%APPDATA%\Tencent\WeChat\XPlugin",
         ],
         "level": "local",
         "desc": "微信下载的小程序插件与运行组件(约 2.7 GB),聊天记录不在此处,可安全删除",
@@ -270,14 +272,14 @@ MACHINE_TARGETS = [
     {
         "id": "machine_tencent_xwechat_log",
         "name": "微信客户端日志",
-        "paths": [r"%ROAMING%\Tencent\xwechat\log"],
+        "paths": [r"%APPDATA%\Tencent\xwechat\log"],
         "level": "local",
         "desc": "微信运行日志(约 0.2 GB)。需先退出微信,否则文件被占用",
     },
     {
         "id": "machine_baidu_netdisk_module",
         "name": "百度网盘下载模块",
-        "paths": [r"%ROAMING%\baidu\BaiduNetdisk\module"],
+        "paths": [r"%APPDATA%\baidu\BaiduNetdisk\module"],
         "level": "caution",
         "desc": "百度网盘按需下载的模块包(约 2.1 GB),删除后网盘会重新下载",
     },
@@ -307,8 +309,8 @@ MACHINE_TARGETS = [
         "id": "machine_zoom_cache",
         "name": "Zoom 临时文件与语音模型",
         "paths": [
-            r"%ROAMING%\Zoom\tmp_bin",
-            r"%ROAMING%\Zoom\asr",
+            r"%APPDATA%\Zoom\tmp_bin",
+            r"%APPDATA%\Zoom\asr",
         ],
         "level": "local",
         "desc": "Zoom 临时二进制与语音识别模型(约 0.75 GB),需先退出 Zoom",
@@ -487,46 +489,55 @@ MACHINE_TARGETS = [
 
 
 # ====================== 路径工具 ======================
+# 变量规范(标准 §2.3):只允许 Windows 标准变量,且规则源头只写
+# %APPDATA% / %LOCALAPPDATA% / %USERPROFILE% / %TEMP% / %TMP% /
+# %PROGRAMFILES% / %PROGRAMDATA% / %SYSTEMDRIVE%。
+#
+# 历史问题:早期把非标准的 %ROAMING% 写进保护名单与清理项,os.path.expandvars
+# 不认识它 —— 展开后仍是字面量,于是 7 条保护前缀与 6 个本机项静默失效。
+# 现在源头一律写 %APPDATA%(语义等价),并在模块加载时做**硬校验**:
+# 未知变量 / 展开失败 / 根前缀非法 / keep_pattern 编译失败 → raise ValueError,
+# 不允许带病启动(这是 fail-closed 的前置拦截)。
 
-# %ROAMING% 不是 Windows 的真实环境变量(历史写法),真正对应的是 %APPDATA%,
-# 即 C:\Users\<用户>\AppData\Roaming。早期版本把 %ROAMING% 直接写进保护名单
-# 与清理项,而 os.path.expandvars 不认识它 —— 展开后仍是字面量,
-# 于是 24 条保护前缀里有 7 条、25 个本机项里有 6 个**静默失效**
-# (保护规则形同虚设,清理项永远 0 字节)。
-# 这里显式定义别名,把历史写法映射到真实变量。
-ENV_ALIASES = {
-    "ROAMING": ("APPDATA",),
-}
+ALLOWED_VARS = frozenset({
+    "APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "SYSTEMDRIVE",
+})
 
-_VAR_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
+_VAR_RE = re.compile(r"%([^%]+)%")
+_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_UNC_ROOT_RE = re.compile(r"^\\\\[^\\/]+[\\/][^\\/]+")
+
+
+def vars_in(text: str) -> list:
+    """文本里出现的变量名(大写、去重、保序)。"""
+    out = []
+    for name in _VAR_RE.findall(text or ""):
+        up = name.upper()
+        if up not in out:
+            out.append(up)
+    return out
 
 
 def resolve_var(name: str) -> str:
-    """取环境变量值,支持 ENV_ALIASES 别名;未定义返回空串。"""
-    pending = [name.upper()]
-    seen = set()
-    while pending:
-        cur = pending.pop(0)
-        if cur in seen:
-            continue
-        seen.add(cur)
-        value = os.environ.get(cur, "")
-        if value:
-            return value
-        pending.extend(alias.upper() for alias in ENV_ALIASES.get(cur, ()))
-    return ""
+    """取环境变量值;本机未定义时返回空串。"""
+    return os.environ.get(str(name).upper(), "")
 
 
-def expand_vars(text: str) -> str:
-    """展开 %VAR%(含别名)。无法解析的变量原样保留,交给 fail-closed 逻辑处理。"""
-    if not text or "%" not in text:
-        return text
+def expand(path: str) -> str:
+    """**唯一展开函数**(标准 §2.3.3):expandvars + expanduser + normpath。
 
-    def _repl(match):
-        value = resolve_var(match.group(1))
-        return value if value else match.group(0)
-
-    return _VAR_RE.sub(_repl, text)
+    仍有 % 残留说明变量在本机解析不出来(精简系统/组策略重定向),
+    记 WARNING 并保留字面量,交给 fail-closed 的尾巴匹配处理;
+    未知变量名不会走到这里 —— 启动校验阶段已经 raise。
+    """
+    raw = path or ""
+    # 先按 Windows 的 %VAR% 语义替换(平台无关,Linux CI 也能模拟),
+    # 再交给 expandvars/expanduser 处理 $VAR 与 ~。
+    out = _VAR_RE.sub(
+        lambda m: resolve_var(m.group(1)) or m.group(0), raw,
+    )
+    return os.path.normpath(os.path.expandvars(os.path.expanduser(out)))
 
 
 def has_unresolved_vars(text: str) -> bool:
@@ -534,62 +545,62 @@ def has_unresolved_vars(text: str) -> bool:
     return bool(_VAR_RE.search(text or ""))
 
 
-def expand(path: str) -> str:
-    """展开 %VAR%(含别名)与 ~,并规整路径(不要求存在)。"""
-    return os.path.normpath(os.path.expanduser(expand_vars(path)))
-
-
-def unresolved_prefixes() -> list:
-    """展开后仍未解析的保护前缀。
-
-    这些前缀按 fail-closed 处理:变量定位不到时,宁可多保护也不误删。
-    """
-    return [p for p in PROTECT_PREFIXES if has_unresolved_vars(expand(p))]
+def _env_key() -> tuple:
+    """保护判定缓存键的一部分:环境变量变化必须让缓存失效。"""
+    return tuple((name, os.environ.get(name, "")) for name in sorted(ALLOWED_VARS))
 
 
 def _norm(path: str) -> str:
-    """统一成小写 + 正斜杠,便于前缀比较。"""
+    """统一成小写 + 正斜杠,便于前缀比较(Windows 路径比较一律 normcase)。"""
     return os.path.normpath(path).lower().replace("\\", "/")
 
 
-def protect_prefixes() -> list:
+def protect_prefixes(prefixes=None) -> list:
     """展开后的保护前缀(小写正斜杠形式)。"""
-    return [_norm(expand(p)) for p in PROTECT_PREFIXES]
+    src = PROTECT_PREFIXES if prefixes is None else prefixes
+    return [_norm(expand(p)) for p in src]
 
 
-def allowlist_paths() -> list:
+def allowlist_paths(allowlist=None) -> list:
     """展开后的精确豁免路径(小写正斜杠形式)。"""
-    return [_norm(expand(p)) for p in DELETE_ALLOWLIST]
+    src = DELETE_ALLOWLIST if allowlist is None else allowlist
+    return [_norm(expand(p)) for p in src]
 
 
-# 展开结果缓存:删除入口会对每个文件做一次保护判定,
-# 每次都重新展开 24 条前缀太浪费。键 = 原始常量元组,
-# 调用方(或测试)临时改动 PROTECT_PREFIXES 时会自动重建。
+def unresolved_prefixes() -> list:
+    """本机解析不出来的保护前缀(运行期 fail-closed 兜底用)。"""
+    return [p for p in PROTECT_PREFIXES if has_unresolved_vars(expand(p))]
+
+
+# 展开结果缓存:删除入口要对每个文件做一次保护判定,每次重新展开 24 条前缀太浪费。
+# 键 = (原始常量元组, 豁免元组, 相关环境变量取值),注入参数或改环境都会自动重建。
 _PROTECT_CACHE = {}
 
 
-def _compiled_protection() -> tuple:
+def _compiled_protection(prefixes=None, allowlist=None) -> tuple:
     """预展开保护前缀与豁免清单,返回 (prefixes, allowlist)。
 
     prefixes 的两类元素:
       (head, None) — head 是已解析的绝对前缀,按目录前缀匹配
-      (None, tail) — 该前缀含未解析变量,只能拿去掉变量后的尾巴做后缀匹配
-                     (fail-closed:匹配到就保护)
+      (None, tail) — 该前缀含本机解析不出的变量,只能拿去掉变量后的尾巴做
+                     后缀匹配(fail-closed:匹配到就保护)
     """
-    key = (tuple(PROTECT_PREFIXES), tuple(DELETE_ALLOWLIST))
+    ptuple = tuple(PROTECT_PREFIXES if prefixes is None else prefixes)
+    atuple = tuple(DELETE_ALLOWLIST if allowlist is None else allowlist)
+    key = (ptuple, atuple, _env_key())
     cached = _PROTECT_CACHE.get(key)
     if cached is not None:
         return cached
-    prefixes = []
-    for raw in PROTECT_PREFIXES:
+    entries = []
+    for raw in ptuple:
         resolved = expand(raw)
         if has_unresolved_vars(resolved):
             tail = _norm(_VAR_RE.sub("", resolved)).strip("/")
-            prefixes.append((None, tail))
+            entries.append((None, tail))
         else:
-            prefixes.append((_norm(resolved), None))
-    allow = frozenset(_norm(expand(raw)) for raw in DELETE_ALLOWLIST)
-    data = (tuple(prefixes), allow)
+            entries.append((_norm(resolved), None))
+    allow = frozenset(_norm(expand(raw)) for raw in atuple)
+    data = (tuple(entries), allow)
     if len(_PROTECT_CACHE) >= 8:
         _PROTECT_CACHE.clear()
     _PROTECT_CACHE[key] = data
@@ -604,33 +615,116 @@ def _matches_unresolved_tail(npath: str, tail: str) -> bool:
     return ("/" + tail + "/") in ("/" + npath.strip("/") + "/")
 
 
-def is_allowlisted(path: str) -> bool:
-    """是否命中精确豁免(允许删除,即使位于保护前缀之下)。"""
-    return _norm(path) in _compiled_protection()[1]
+def is_allowlisted(path: str, *, allowlist=None) -> bool:
+    """是否命中精确豁免(允许删除,即使位于保护前缀之下)。
+
+    判定链上任何异常 → 返回 False(不豁免 = 视为受保护),并写 WARNING。
+    """
+    try:
+        return _norm(str(path or "")) in _compiled_protection(allowlist=allowlist)[1]
+    except Exception as e:                                   # pragma: no cover
+        logging.warning("is_allowlisted 异常,按不豁免处理 path=%s: %s", path, e)
+        return False
 
 
-def is_protected(path: str) -> bool:
+def is_protected(path: str, *, prefixes=None, allowlist=None) -> bool:
     """是否位于保护前缀之下(且未被精确豁免)。
 
-    注意:被保护的是**目录**,所以对目录里的文件同样生效。
-    前缀里的变量解析不出来时按 fail-closed 处理:宁可保护,不误删。
+    保护的是**目录**,所以对目录里的文件同样生效。
+    任何异常(规则读不到、路径解析失败、编码异常)→ 返回 True + WARNING,
+    即 fail-closed:无法确认安全 = 视为受保护(标准 §2.1)。
     """
-    n = _norm(path)
-    prefixes, allow = _compiled_protection()
-    if n in allow:
-        return False
-    for head, tail in prefixes:
-        if head is None:
-            if _matches_unresolved_tail(n, tail):
+    try:
+        n = _norm(str(path or ""))
+        protected, allow = _compiled_protection(prefixes, allowlist)
+        if n in allow:
+            return False
+        for head, tail in protected:
+            if head is None:
+                if _matches_unresolved_tail(n, tail):
+                    return True
+            elif n == head or n.startswith(head + "/"):
                 return True
-        elif n == head or n.startswith(head + "/"):
-            return True
-    return False
+        return False
+    except Exception as e:
+        logging.warning("is_protected 异常,按受保护处理 path=%s: %s", path, e)
+        return True
+
+
+# ====================== 启动硬校验(标准 §2.3.4) ======================
+
+def _check_rule(label: str, raw) -> list:
+    """校验单条路径规则,返回问题描述列表(空表示合法)。"""
+    problems = []
+    if not isinstance(raw, str) or not raw.strip():
+        return [f"{label}: 路径为空或类型非法({raw!r})"]
+    unknown = [v for v in vars_in(raw) if v not in ALLOWED_VARS]
+    if unknown:
+        problems.append(
+            f"{label}: 含非标准变量 {['%' + v + '%' for v in unknown]}"
+            f"(只允许 {sorted(ALLOWED_VARS)}): {raw!r}"
+        )
+        return problems
+    resolved = expand(raw)
+    if has_unresolved_vars(resolved):
+        # 变量名合法但本机没有这个变量(Linux CI / 精简系统 / 组策略重定向)。
+        # 生产机(Windows 10/11)上这些变量必然存在,strict_env=True 时会报错;
+        # 默认只记为「未解析」,运行期按 fail-closed 尾巴匹配处理。
+        return problems
+    if not (_DRIVE_ROOT_RE.match(resolved) or _UNC_ROOT_RE.match(resolved)):
+        problems.append(f"{label}: 展开结果不是绝对路径: {raw!r} → {resolved!r}")
+    return problems
+
+
+def validate_rules(*, strict_env: bool = False) -> None:
+    """启动硬校验:规则写错就直接 raise ValueError,不允许带病启动。
+
+    strict_env=True 时,即便变量名合法,只要本机解析不出来也报错 ——
+    在 Windows 10/11 上这是最终口径(Linux CI 无 %APPDATA%,
+    故默认只校验变量名与路径形态,未解析的规则在运行期按 fail-closed 处理)。
+    """
+    problems = []
+    for idx, raw in enumerate(PROTECT_PREFIXES):
+        problems.extend(_check_rule(f"PROTECT_PREFIXES[{idx}]", raw))
+    for spec in MACHINE_TARGETS:
+        tid = spec.get("id", "?")
+        for raw in spec.get("paths") or []:
+            problems.extend(_check_rule(f"MACHINE_TARGETS[{tid}].paths", raw))
+        for raw in spec.get("supports") or []:
+            problems.extend(_check_rule(f"MACHINE_TARGETS[{tid}].supports", raw))
+        pattern = spec.get("keep_pattern")
+        if pattern:
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                problems.append(f"MACHINE_TARGETS[{tid}].keep_pattern 无法编译: {e}")
+    for idx, raw in enumerate(DELETE_ALLOWLIST):
+        problems.extend(_check_rule(f"DELETE_ALLOWLIST[{idx}]", raw))
+    if strict_env:
+        for label, items in (("PROTECT_PREFIXES", PROTECT_PREFIXES),
+                             ("DELETE_ALLOWLIST", DELETE_ALLOWLIST)):
+            for idx, raw in enumerate(items):
+                if has_unresolved_vars(expand(raw)):
+                    problems.append(
+                        f"{label}[{idx}]: 本机无法解析变量 {raw!r}"
+                        "(Windows 上必须可解析)"
+                    )
+    if not PROTECT_PREFIXES:
+        problems.append("PROTECT_PREFIXES 为空:空保护名单属于异常状态")
+    unresolved = len(unresolved_prefixes())
+    if unresolved:
+        logging.warning(
+            "本机有 %d 条保护前缀的变量解析不出来(非 Windows 环境属正常),"
+            "运行期按「宁可保护不删」处理", unresolved,
+        )
+    if problems:
+        detail = "\n".join(f"  - {p}" for p in problems)
+        raise ValueError(f"machine_profile 规则校验失败({len(problems)} 项):\n{detail}")
 
 
 def locked_app_hint(path: str) -> str:
     """猜测是哪个程序锁住了这个路径(用于提示用户关闭后重跑)。"""
-    n = path.replace("/", "\\")
+    n = str(path or "").replace("/", "\\")
     for frag, app in LOCKED_APP_HINTS:
         if frag.lower() in n.lower():
             return app
@@ -645,3 +739,8 @@ def machine_target_specs() -> list:
         s["source"] = "machine"
         specs.append(s)
     return specs
+
+
+# 模块加载即校验:规则里出现未知变量/非法路径 → 直接 ImportError(ValueError),
+# 绝不允许「保护名单静默失效」的档案进入运行状态。
+validate_rules()
