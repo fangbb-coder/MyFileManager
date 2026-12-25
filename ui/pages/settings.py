@@ -97,7 +97,8 @@ class SettingsPage(tk.Frame):
         mode_row.pack(fill=tk.X, pady=(tokens.XS, 0))
         HintLabel(
             mode_row, self.core,
-            "默认移入回收站，可恢复；永久删除不可恢复，请谨慎切换。",
+            "默认移入回收站，可恢复；永久删除不可恢复。"
+            "该选择只在本次运行有效，重启后回到回收站。",
             bg=WC.CARD,
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
         make_button(mode_row, core, "切换", self._toggle_delete_mode,

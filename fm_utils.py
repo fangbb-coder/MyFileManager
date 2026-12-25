@@ -6,7 +6,6 @@
 """
 
 import os
-import shutil
 import hashlib
 import logging
 from datetime import datetime
@@ -92,99 +91,18 @@ def is_path_safe(path: str, base_dir: str) -> bool:
 
 
 def copy_file(source_path: str, dest_path: str, overwrite: bool = True) -> bool:
+    """复制文件(覆盖场景原子替换)。
+
+    实现在引擎层 `cleaner.atomic_copy`:
+      - 先写同目录临时文件,再 `os.replace` 原子覆盖 —— 不会出现
+        「先删目标再拷贝,拷到一半失败把旧文件也弄丢」的问题;
+      - 临时文件的创建/清理也只发生在引擎层,符合「删除入口唯一」的约束
+        (标准 §1.1:入口外不得出现 os.remove / unlink / rmtree)。
+
+    延迟导入避免 fm_utils 与引擎在模块加载期互相依赖。
     """
-    复制文件，支持覆盖选项
-
-    Args:
-        source_path: 源文件路径
-        dest_path: 目标文件路径
-        overwrite: 是否覆盖已存在的文件
-
-    Returns:
-        bool: 复制是否成功
-    """
-    try:
-        # 检查源文件是否存在
-        if not os.path.exists(source_path):
-            logging.error(f"源文件不存在: {source_path}")
-            return False
-
-        # 检查路径长度（Windows 限制 260 字符）
-        if len(dest_path) > 250:
-            logging.error(f"目标路径过长 ({len(dest_path)} 字符): {dest_path[:100]}...")
-            return False
-
-        # 确保目标目录存在
-        dest_dir = os.path.dirname(dest_path)
-        if dest_dir:
-            try:
-                os.makedirs(dest_dir, exist_ok=True)
-            except Exception as e:
-                logging.error(f"创建目标目录失败: {dest_dir}: {str(e)}")
-                return False
-        
-        # 检查目标文件是否存在
-        if os.path.exists(dest_path) and not overwrite:
-            logging.warning(f"目标文件已存在，不覆盖: {dest_path}")
-            return False
-        
-        # 如果目标文件存在且需要覆盖，先删除
-        if os.path.exists(dest_path) and overwrite:
-            try:
-                os.remove(dest_path)
-            except Exception as e:
-                logging.error(f"删除旧目标文件失败: {dest_path}: {str(e)}")
-                return False
-        
-        # 复制文件
-        try:
-            shutil.copy2(source_path, dest_path)
-            logging.info(f"文件复制成功: {source_path} -> {dest_path}")
-            return True
-        except Exception as e:
-            logging.error(f"文件复制失败 {source_path} -> {dest_path}: {str(e)}")
-            return False
-    except Exception as e:
-        logging.error(f"文件复制异常 {source_path} -> {dest_path}: {str(e)}")
-        return False
-
-
-def delete_file(file_path: str) -> bool:
-    """
-    删除文件
-    
-    Args:
-        file_path: 文件路径
-    
-    Returns:
-        bool: 删除是否成功
-    """
-    try:
-        os.remove(file_path)
-        logging.info(f"文件删除成功: {file_path}")
-        return True
-    except Exception as e:
-        logging.error(f"文件删除失败 {file_path}: {str(e)}")
-        return False
-
-
-def delete_directory(dir_path: str) -> bool:
-    """
-    删除目录
-    
-    Args:
-        dir_path: 目录路径
-    
-    Returns:
-        bool: 删除是否成功
-    """
-    try:
-        shutil.rmtree(dir_path)
-        logging.info(f"目录删除成功: {dir_path}")
-        return True
-    except Exception as e:
-        logging.error(f"目录删除失败 {dir_path}: {str(e)}")
-        return False
+    from cleaner import atomic_copy
+    return atomic_copy(source_path, dest_path, overwrite=overwrite)
 
 
 def should_ignore_file(file_path: str, ignore_patterns: Optional[List[str]]) -> bool:

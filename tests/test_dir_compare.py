@@ -293,25 +293,33 @@ def test_diff_after_copy():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ====================== 执行 ======================
-test_basic_tree()
-test_stats_counts()
-test_hash_compare()
-test_ignore_patterns()
-test_manual_ignore()
-test_empty_dir_compare()
-test_no_write_side_effects()
-test_text_diff()
-test_binary_diff()
-test_is_text_file()
-test_diff_after_copy()
 
-print(f"\n{'=' * 50}")
-print(f"通过: {PASS}    失败: {FAIL}")
-if ERRORS:
-    print("\n失败详情:")
-    for e in ERRORS:
-        print(f"  - {e}")
-print("=" * 50)
 
-sys.exit(0 if FAIL == 0 else 1)
+def main():
+    """按顺序执行全部用例(仅直接运行时调用)。"""
+    # ====================== 执行 ======================
+    test_basic_tree()
+    test_stats_counts()
+    test_hash_compare()
+    test_ignore_patterns()
+    test_manual_ignore()
+    test_empty_dir_compare()
+    test_no_write_side_effects()
+    test_text_diff()
+    test_binary_diff()
+    test_is_text_file()
+    test_diff_after_copy()
+
+    print(f"\n{'=' * 50}")
+    print(f"通过: {PASS}    失败: {FAIL}")
+    if ERRORS:
+        print("\n失败详情:")
+        for e in ERRORS:
+            print(f"  - {e}")
+    print("=" * 50)
+
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

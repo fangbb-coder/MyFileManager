@@ -103,9 +103,9 @@ machine_profile.py
 ```
 %USERPROFILE%\WPSDrive                              企业云盘同步文件
 %USERPROFILE%\Yinxiang Biji                        有道云笔记
-%ROAMING%\Trae CN\ModularData                      AI 对话历史 database.db
+%APPDATA%\Trae CN\ModularData                      AI 对话历史 database.db
 %LOCALAPPDATA%\JianyingPro\User Data\SupplysStore 剪映素材库
-%ROAMING%\kingsoft\office6                         WPS 配置与文档自动备份
+%APPDATA%\kingsoft\office6                         WPS 配置与文档自动备份
 %USERPROFILE%\.minimax  %USERPROFILE%\.mavis       agent 运行时
 %LOCALAPPDATA%\hermes                               hermes-agent 运行时
 %LOCALAPPDATA%\Programs                             已安装的软件本体
@@ -125,10 +125,11 @@ machine_profile.py
 > 没有豁免机制时，这几个文件会被静默跳过 —— 报告里显示 0 释放，**看起来像删过，实际一个没删**。
 > 判定顺序：**扩展名保护 > 精确豁免 > 目录前缀保护**。
 
-> **变量展开**：`%ROAMING%` 不是 Windows 的真实环境变量（真实变量是 `%APPDATA%`，指向 `…\AppData\Roaming`），
-> 档案里沿用的是这个历史写法，引擎已在 `machine_profile.ENV_ALIASES` 里显式把它映射到 `%APPDATA%`。
-> 万一某个变量在本机解析不出来（例如精简系统缺变量），保护判定按 **fail-closed** 处理：拿掉变量后的路径尾巴一旦出现，
-> **宁可保护不删**，绝不因为「前缀匹配不上」而误删。
+> **变量规则**：档案里只允许写 Windows 标准变量（`%APPDATA%`、`%LOCALAPPDATA%`、`%USERPROFILE%`、
+> `%TEMP%`、`%PROGRAMFILES%`、`%PROGRAMDATA%`、`%SYSTEMDRIVE%`）。历史版本里写错的那个变量名并不是
+> Windows 真实变量，已全部改写为语义等价的 `%APPDATA%`；模块加载时会做**硬校验**，出现未知变量直接报错，不允许带病启动。
+> 万一某个合法变量在本机解析不出来（精简系统/组策略重定向），保护判定按 **fail-closed** 处理：拿掉变量后的路径尾巴
+> 一旦出现，**宁可保护不删**，绝不因为「前缀匹配不上」而误删。
 
 ### 查看档案
 
@@ -305,7 +306,7 @@ python cleaner.py --scan     # 无头扫描
 - 实时显示 **目标磁盘使用率** 与 **可清理空间**
 - 异步扫描与清理，UI 全程不卡顿，支持中途取消
 - 清理前可勾选 **创建系统还原点** 和 **同时清空回收站**（只清目标盘；清空前的确认弹窗若长时间无响应会超时跳过，不会卡住清理流程）
-- 删除策略可切换：**默认移入回收站（可恢复）**，在「设置 → 删除方式」显式切换后才改为永久删除；界面文案随策略同步变化
+- 删除策略可切换：**默认移入回收站（可恢复）**，只有本次运行在「设置 → 删除方式」里显式切换后才会永久删除；重启后回到回收站（不记忆为持久默认值），界面文案随策略同步变化
 - 深色 / 浅色主题切换（设置页或主题按钮，切换后保留扫描结果）
 - 侧边栏 + 页头 + 页面栈 + 可折叠日志抽屉；专业蓝主色 `#2563EB`
 - 概览页展示系统盘使用率与全部磁盘容量；设置页展示权限与保护规则统计
@@ -323,8 +324,8 @@ python cleaner.py --scan     # 无头扫描
 | 精确豁免 | 豁免优先于目录保护，避免「报告显示 0 释放」的假象 |
 | 系统还原点 | 清理前可创建还原点，高级操作前强制创建，出错可回滚 |
 | 文件白名单 | 支持按扩展名和路径前缀配置，保护重要文件不被误删 |
-| 统一删除入口 | 所有清理/删除动作（垃圾清理、大文件、重复文件、文件夹比较、同步删除）都走 `delete_path` / `delete_paths`，保护名单在入口内再校验一次，调用方绕不过去 |
-| 回收站优先 | 入口默认走系统回收站 API（可恢复）；永久删除只有在「设置 → 删除方式」显式切换后才生效 |
+| 统一删除入口 | 所有清理/删除动作都走 `cleaner.delete_one` / `delete_many`（兼容包装 `delete_path` / `delete_paths`）；保护名单在入口内再校验一次，空 whitelist 也无法削弱保护 |
+| 回收站优先 | 入口默认走系统回收站 API（可恢复）；永久删除只在当次运行显式切换后生效；盘符根 / 网络共享根 / `C:\Windows`、`System32`、`Program Files` 等系统目录一律拒绝 |
 | 只读比较 | 目录比较入口零写操作 |
 | 默认内容判定 | MD5 为默认判定依据，避开「同秒同大小文件」误判 |
 
@@ -369,7 +370,8 @@ C盘清理工具/
 │   ├── test_machine_profile.py  # 规则档案 / 引擎能力测试
 │   ├── test_folder_compare.py   # 同步与复制测试
 │   ├── test_dir_compare.py      # 目录树比较 / 内容 diff 测试
-│   ├── test_p0_fixes.py         # P0 回归:统一删除入口 / 变量展开 / 回收站等待
+│   ├── test_p0_fixes.py         # P0 回归(unittest):删除入口 / 变量展开 / 回收站等待
+│   └── static/test_single_delete_entry.py  # AST 门禁:入口外不许出现删除调用
 │   └── test_utils.py, mocks.py
 └── dist/
     └── 文件管理大师V1.0.exe    # 打包好的单文件 exe

@@ -1,0 +1,142 @@
+"""静态门禁:全仓库只允许存在一个删除入口(标准 §1.1)。
+
+做法:扫源码 AST,凡是 `os.remove` / `os.unlink` / `Path.unlink` /
+`os.rmdir` / `shutil.rmtree` / `SHFileOperationW` 这类删除调用,
+只要不在 `cleaner.py` 的入口原语白名单里,用例直接失败。
+
+这条检查本身就是「唯一入口」的验收手段:
+删掉入口、或在业务代码里偷偷写回 `unlink()`,这里先红。
+"""
+
+from __future__ import annotations
+
+import ast
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 扫描范围:生产代码(不含 _archive 历史源码、tests 自身、打包产物)
+PRODUCTION_DIRS = ("ui",)
+PRODUCTION_FILES = (
+    "cleaner.py", "fm_utils.py", "file_sync.py",
+    "dir_compare.py", "machine_profile.py",
+)
+
+# 删除入口内部的原语白名单:(文件, 所在函数, 被调用的方法名)
+ENTRY_PRIMITIVES = {
+    ("cleaner.py", "safe_remove_file", "unlink"),
+    ("cleaner.py", "atomic_copy", "remove"),          # 只清理自己写的临时文件
+    ("cleaner.py", "_delete_collected", "rmdir"),
+    ("cleaner.py", "_rm", "rmdir"),                   # _delete_collected 的内嵌 helper
+    ("cleaner.py", "_delete_collected", "rmtree"),
+    ("cleaner.py", "safe_remove_dir", "rmtree"),
+    ("cleaner.py", "_prune_empty_dirs", "rmdir"),
+    ("cleaner.py", "move_to_recycle_bin", "SHFileOperationW"),
+    ("cleaner.py", "move_to_recycle_bin_batch", "SHFileOperationW"),
+}
+
+DELETING_ATTRS = {"unlink", "remove", "rmdir", "rmtree", "SHFileOperationW"}
+
+
+def _iter_python_files():
+    for name in PRODUCTION_FILES:
+        path = REPO_ROOT / name
+        if path.exists():
+            yield path
+    for folder in PRODUCTION_DIRS:
+        for path in sorted((REPO_ROOT / folder).rglob("*.py")):
+            yield path
+
+
+class _DeletionVisitor(ast.NodeVisitor):
+    """记录每次删除调用及其所在函数。"""
+
+    def __init__(self, relpath: str):
+        self.relpath = relpath
+        self.stack = []
+        self.calls = []          # [(函数名, 方法名, 行号)]
+
+    def visit_FunctionDef(self, node):
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_Call(self, node):
+        func = node.func
+        attr = None
+        if isinstance(func, ast.Attribute):
+            attr = func.attr
+        elif isinstance(func, ast.Name):
+            attr = func.id
+        if attr in DELETING_ATTRS:
+            self.calls.append((self.stack[-1] if self.stack else "<module>",
+                               attr, node.lineno))
+        self.generic_visit(node)
+
+
+class SingleDeleteEntryGate(unittest.TestCase):
+    """入口外出现删除调用 → 失败。"""
+
+    def test_no_delete_outside_entry(self):
+        offenders = []
+        for path in _iter_python_files():
+            relpath = path.relative_to(REPO_ROOT).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            visitor = _DeletionVisitor(relpath)
+            visitor.visit(tree)
+            for func, attr, lineno in visitor.calls:
+                if (relpath, func, attr) in ENTRY_PRIMITIVES:
+                    continue
+                offenders.append(f"{relpath}:{lineno} {func}().{attr}")
+        self.assertEqual(
+            [], offenders,
+            "删除入口之外出现了删除调用(标准 §1.1):\n  "
+            + "\n  ".join(offenders),
+        )
+
+    def test_fm_utils_has_no_delete_api(self):
+        """fm_utils 不允许再提供第二套删除实现。"""
+        import fm_utils
+
+        for name in ("delete_file", "delete_directory"):
+            self.assertFalse(
+                hasattr(fm_utils, name),
+                f"fm_utils.{name} 必须删除(标准 §1.1 禁止第二套删除实现)",
+            )
+
+    def test_business_callers_use_entry(self):
+        """业务调用方必须调统一入口,不得直连回收站 API。"""
+        expectations = {
+            "ui/pages/find_same.py": ("delete_paths",),
+            "ui/pages/folder_sync.py": ("delete_path", "delete_paths"),
+            "ui/pages/settings.py": ("set_delete_mode",),
+            "ui/pages/overview.py": ("get_delete_mode",),
+            "file_sync.py": ("delete_path",),
+        }
+        for relpath, must_have in expectations.items():
+            source = (REPO_ROOT / relpath).read_text(encoding="utf-8")
+            for token in must_have:
+                self.assertIn(token, source, f"{relpath} 未接入统一入口 {token}")
+            self.assertNotIn("move_to_recycle_bin(", source,
+                             f"{relpath} 仍直连回收站 API")
+            self.assertNotIn("os.remove(", source, f"{relpath} 仍有入口外删除")
+
+    def test_entry_api_present(self):
+        """标准 §1.1 要求的数据结构与两个函数必须存在。"""
+        import cleaner
+
+        for name in ("DeletePolicy", "DeleteResult", "DeleteContext",
+                     "delete_one", "delete_many"):
+            self.assertTrue(hasattr(cleaner, name), f"缺少 {name}")
+        self.assertEqual("recycle", cleaner.DeletePolicy.RECYCLE.value)
+        self.assertEqual("purge", cleaner.DeletePolicy.PURGE.value)
+        fields = cleaner.DeleteResult.__dataclass_fields__
+        for name in ("path", "ok", "method", "freed", "reason"):
+            self.assertIn(name, fields, f"DeleteResult 缺字段 {name}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

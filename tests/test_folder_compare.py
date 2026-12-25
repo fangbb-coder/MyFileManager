@@ -210,23 +210,31 @@ def test_copy_to_left_direction():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ====================== 执行 ======================
-test_group_levels()
-test_group_check_helper()
-test_compare_only()
-test_compare_hash_mode()
-test_compare_ignore_patterns()
-test_copy_then_compare_updates()
-test_copy_to_left_direction()
 
 
-# ====================== 总结 ======================
-print(f"\n{'=' * 50}")
-print(f"通过: {PASS}    失败: {FAIL}")
-if ERRORS:
-    print("\n失败详情:")
-    for e in ERRORS:
-        print(f"  - {e}")
-print("=" * 50)
+def main():
+    """按顺序执行全部用例(仅直接运行时调用)。"""
+    # ====================== 执行 ======================
+    test_group_levels()
+    test_group_check_helper()
+    test_compare_only()
+    test_compare_hash_mode()
+    test_compare_ignore_patterns()
+    test_copy_then_compare_updates()
+    test_copy_to_left_direction()
 
-sys.exit(0 if FAIL == 0 else 1)
+
+    # ====================== 总结 ======================
+    print(f"\n{'=' * 50}")
+    print(f"通过: {PASS}    失败: {FAIL}")
+    if ERRORS:
+        print("\n失败详情:")
+        for e in ERRORS:
+            print(f"  - {e}")
+    print("=" * 50)
+
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

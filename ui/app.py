@@ -97,6 +97,18 @@ class MainWindow:
         self.header.grid(row=0, column=0, sticky="ew", padx=(tokens.XL, tokens.XL),
                          pady=(tokens.LG, tokens.SM))
 
+        # 保护档案缺失时(保守模式)顶部常驻告警:不提示就等于让用户以为还能正常清理
+        if getattr(core, "profile_conservative", lambda: False)():
+            banner = tk.Label(
+                main,
+                text="⚠ 本机保护档案未加载:已进入保守模式,所有删除都会被拒绝,"
+                     "高级系统操作已禁用",
+                bg=WC.CARD, fg=WC.RED, font=tokens.FONT_SMALL, anchor="w",
+                padx=tokens.MD, pady=tokens.XS,
+            )
+            banner.grid(row=3, column=0, sticky="ew", padx=tokens.XL,
+                        pady=(0, tokens.MD))
+
         self.content = tk.Frame(main, bg=WC.BG)
         self.content.grid(row=1, column=0, sticky="nsew",
                           padx=tokens.XL, pady=(0, tokens.MD))

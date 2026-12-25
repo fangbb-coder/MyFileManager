@@ -70,7 +70,7 @@ def detect_machine() -> dict:
     detected = []
     for name, (base, rel) in KNOWN_APP_MARKERS.items():
         try:
-            if os.path.exists(os.path.join(expand_vars(base), rel)):
+            if os.path.exists(os.path.join(expand(base), rel)):
                 detected.append(name)
         except (OSError, ValueError):
             continue

@@ -47,31 +47,46 @@ except Exception:                                    # pragma: no cover
 
 
 class _NullProfile:
-    """machine_profile 缺失时的降级替身。"""
+    """machine_profile 缺失时的降级替身 —— **保守模式**。
+
+    保护档案读不到 = 无法确认哪些路径不能删,按 fail-closed 一律视为受保护:
+    此时只会「什么都不删」,绝不会「零保护 + 全功能」(标准 §2.2.2)。
+    UI/日志必须显式提示,并禁止 advanced 档操作。
+    """
 
     PROFILE_VERSION = "0.0"
     PROFILE_BUILT = "-"
-    PROFILE_NOTE = "未找到 machine_profile.py,当前为通用模式"
+    PROFILE_NOTE = "未找到 machine_profile.py,已进入保守模式(拒绝删除,禁用高级项)"
+    CONSERVATIVE_MODE = True
 
     @staticmethod
     def detect_machine():
         return {"matched": False, "detected_apps": [], "hostname": "", "username": ""}
 
     @staticmethod
-    def protect_prefixes():
+    def protect_prefixes(prefixes=None):
         return []
 
     @staticmethod
-    def allowlist_paths():
+    def allowlist_paths(allowlist=None):
         return []
 
     @staticmethod
-    def is_allowlisted(path):
+    def is_allowlisted(path, **kwargs):
         return False
 
     @staticmethod
-    def is_protected(path):
-        return False
+    def is_protected(path, **kwargs):
+        # fail-closed:没有保护档案时一律受保护
+        return True
+
+    @staticmethod
+    def validate_rules(**kwargs):
+        return None
+
+    @staticmethod
+    def unresolved_prefixes():
+        return []
 
     @staticmethod
     def locked_app_hint(path):
@@ -97,6 +112,11 @@ class _NullProfile:
 
 if _mp is None:
     _mp = _NullProfile()
+
+
+def profile_conservative() -> bool:
+    """当前是否处于「保护档案未加载」的保守模式。"""
+    return bool(getattr(_mp, "CONSERVATIVE_MODE", False))
 
 # ====================== 全局常量 ======================
 
@@ -1460,10 +1480,14 @@ def is_whitelisted(path: str, wl: dict) -> bool:
     # 2) 精确豁免:本机档案的 DELETE_ALLOWLIST 优先级高于路径前缀保护
     if _mp.is_allowlisted(path):
         return False
-    # 3) 路径前缀匹配(用户自定义)
+    # 3) 路径前缀匹配(用户自定义)—— 必须带分隔符边界,
+    #    否则 C:/a/b 会误匹配 C:/a/bc(标准 §2.3.5)
     path_lower = path.lower().replace("\\", "/")
     for prefix in (wl or {}).get("path_prefixes", []):
-        if path_lower.startswith(prefix.lower().replace("\\", "/")):
+        pref = prefix.lower().replace("\\", "/").rstrip("/")
+        if not pref:
+            continue
+        if path_lower == pref or path_lower.startswith(pref + "/"):
             return True
     # 4) 本机档案保护前缀
     if _mp.is_protected(path):
@@ -1481,13 +1505,17 @@ def is_protected_path(path: str) -> bool:
     看起来像删过,实际一个没删。
 
     精确豁免(DELETE_ALLOWLIST)优先于目录保护,保证「受保护目录下的
-    已核对垃圾」仍然能删。
+    已核对垃圾」仍然能删。判定链上任何异常一律按受保护返回(fail-closed)。
     """
     if not path:
         return False
-    if _mp.is_allowlisted(path):
-        return False
-    return _mp.is_protected(path)
+    try:
+        if _mp.is_allowlisted(path):
+            return False
+        return _mp.is_protected(path)
+    except Exception as e:
+        _logger.warning("目标级保护判定异常,按受保护处理 path=%s: %s", path, e)
+        return True
 
 
 def locked_app_hint(path: str) -> str:
@@ -1723,6 +1751,49 @@ def safe_remove_file(path: Path) -> bool:
         path.unlink()
         return True
     except (PermissionError, OSError):
+        return False
+
+
+def atomic_copy(source: str, dest: str, overwrite: bool = True) -> bool:
+    """原子复制文件:写同目录临时文件 → `os.replace` 覆盖目标。
+
+    覆盖场景不再「先删目标再拷贝」(旧实现一旦拷贝失败,旧文件也没了);
+    临时文件的创建与清理都只发生在引擎层,保证删除入口唯一
+    (标准 §1.1:入口外不得出现 os.remove / unlink / rmtree)。
+    """
+    src = str(source or "")
+    dst = str(dest or "")
+    if not src or not dst:
+        return False
+    if not os.path.exists(src):
+        _logger.error("源文件不存在: %s", src)
+        return False
+    if len(dst) > 250:
+        _logger.error("目标路径过长 (%d 字符): %s...", len(dst), dst[:100])
+        return False
+    dest_dir = os.path.dirname(dst)
+    if dest_dir:
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+        except OSError as e:
+            _logger.error("创建目标目录失败: %s: %s", dest_dir, e)
+            return False
+    if os.path.exists(dst) and not overwrite:
+        _logger.warning("目标文件已存在,不覆盖: %s", dst)
+        return False
+    tmp = f"{dst}.part-{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        _logger.info("文件复制成功: %s -> %s", src, dst)
+        return True
+    except Exception as e:
+        _logger.error("文件复制失败 %s -> %s: %s", src, dst, e)
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)          # 只清理本函数自己创建的临时文件
+        except OSError:
+            pass
         return False
 
 
@@ -2345,11 +2416,11 @@ _TRASH_WARNED = False
 _WHITELIST_CACHE = {"whitelist": None, "sig": None}
 
 # 系统关键目录:等于这些目录、或位于其子树下的路径一律拒绝删除
-_SYSTEM_DIR_KEYS = ("windows", "windows/system32", "windows/syswow64",
-                    "program files", "program files (x86)", "programdata")
-# 子树全禁的目录(Windows/Temp、Prefetch 等是真垃圾,不在禁列)
-_SYSTEM_SUBTREE_KEYS = ("windows/system32", "windows/syswow64",
-                        "program files", "program files (x86)", "programdata")
+_SYSTEM_DIR_NAMES = ("windows", "windows/system32", "windows/syswow64",
+                     "program files", "program files (x86)", "programdata")
+# 子树整体禁删的目录(Windows/Temp、Prefetch 等真垃圾不在禁列)
+_SYSTEM_SUBTREE_NAMES = ("windows/system32", "windows/syswow64",
+                         "program files", "program files (x86)", "programdata")
 
 
 @dataclass
@@ -2478,21 +2549,32 @@ def _entry_whitelist(extra: dict = None) -> dict:
 
 
 def _norm_key(path: str) -> str:
-    """删除入口的路径规范化(小写 + 正斜杠 + 去掉多余分隔符)。"""
+    """删除入口的路径规范化(小写 + 正斜杠 + 去掉多余分隔符)。
+
+    UNC 前缀(`\\\\server\\share`)要原样保留前两个斜杠,否则
+    「网络共享根」会被误判成普通绝对路径。
+    """
     s = str(path or "").replace("\\", "/")
+    is_unc = s.startswith("//")
     s = re.sub(r"/+", "/", s).rstrip("/")
+    if is_unc and not s.startswith("//"):
+        s = "/" + s
     return s.lower()
 
 
 def _system_dir_keys() -> tuple:
     """系统关键目录的规范化键(含 %SystemDrive% / %ProgramFiles% 展开值)。"""
-    keys = list(_SYSTEM_DIR_KEYS)
-    for raw in (r"%SystemDrive%\Windows", r"%SystemDrive%\Windows\System32",
-                r"%PROGRAMFILES%", r"%PROGRAMDATA%"):
+    keys = set()
+    drives = {str(_SYSTEM_DRIVE).lower()[:1], "c"}
+    for raw in (r"%SystemDrive%", r"%PROGRAMFILES%", r"%PROGRAMDATA%"):
         expanded = _norm_key(_mp.expand(raw))
-        if "%" not in expanded and expanded and expanded not in keys:
-            keys.append(expanded.lstrip("/") if expanded.startswith("/") else expanded)
-    return tuple(keys)
+        m = re.match(r"^([a-z]):", expanded) if "%" not in expanded else None
+        if m:
+            drives.add(m.group(1))
+    for drive in drives:
+        for name in _SYSTEM_DIR_NAMES:
+            keys.add(f"{drive}:/{name}")
+    return tuple(sorted(keys))
 
 
 def _hard_block_reason(path: str) -> str:
@@ -2504,16 +2586,13 @@ def _hard_block_reason(path: str) -> str:
         return "盘符根目录"
     if re.fullmatch(r"//[^/]+/[^/]+", key):
         return "网络共享根目录"
-    for dir_key in _system_dir_keys():
-        if key == dir_key:
+    keys = _system_dir_keys()
+    if key in keys:
+        return "系统关键目录"
+    for dir_key in keys:
+        name = dir_key.split(":/", 1)[-1]
+        if name in _SYSTEM_SUBTREE_NAMES and key.startswith(dir_key + "/"):
             return "系统关键目录"
-    for dir_key in _system_dir_keys():
-        if dir_key.split("/")[-1] not in ("windows",) and key.startswith(dir_key + "/"):
-            return "系统关键目录"
-    for subtree in _SYSTEM_SUBTREE_KEYS:
-        for dir_key in _system_dir_keys():
-            if dir_key.endswith(subtree) and key.startswith(dir_key + "/"):
-                return "系统关键目录"
     return ""
 
 
@@ -2679,7 +2758,6 @@ def delete_one(path, *, policy=None, ctx=None) -> DeleteResult:
         if use_policy == DELETE_MODE_TRASH:
             if ctx.dry_run:
                 files, total = _tree_stats(target) if is_dir else (1, _path_size(target))
-                res.update_ok = None
                 res.ok, res.removed, res.recycled = True, files, total
                 res.reason = "dry-run"
                 return res
@@ -3138,6 +3216,13 @@ def _run_command_target(target: dict) -> dict:
     if tid == "cleanmgr_sagerun":
         _register_cleanmgr_categories()
     timeout = _COMMAND_TIMEOUTS.get(tid, 300)
+    # hiberfil.sys 的体积要在执行命令前取:powercfg /h off 成功后系统会自己回收它。
+    # 这里**不做任何直接删除**(入口外禁止删除,标准 §1.1),
+    # 命令没删干净时只提示用户重启后系统自动回收。
+    hiber = Path(r"C:\hiberfil.sys")
+    hiber_size = 0
+    if tid == "hibernation_disable" and hiber.exists():
+        hiber_size = _path_size(hiber)
     try:
         r = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
@@ -3147,23 +3232,16 @@ def _run_command_target(target: dict) -> dict:
             _logger.warning("command %s 失败 rc=%s stderr=%s",
                             tid, r.returncode, (r.stderr or "")[:200])
             return {"removed": 0, "freed": 0, "errors": 1, "skipped": 0}
-        # 命令成功后,特殊处理 hiberfil.sys
+        # 命令成功后,特殊处理 hiberfil.sys 的统计
         if tid == "hibernation_disable":
-            hiber = Path(r"C:\hiberfil.sys")
-            freed = 0
-            removed = 0
             if hiber.exists():
-                try:
-                    freed = hiber.stat().st_size
-                    # powercfg 已关休眠,hiberfil.sys 通常被自动删,但有时会残留
-                    try:
-                        hiber.unlink()
-                        removed = 1
-                    except (PermissionError, OSError) as e:
-                        _logger.warning("hiberfil.sys 残留未删: %s", e)
-                except (PermissionError, OSError) as e:
-                    _logger.warning("hiberfil.sys 状态读取失败: %s", e)
-            return {"removed": removed, "freed": freed, "errors": 0, "skipped": 0}
+                _logger.warning(
+                    "hiberfil.sys 仍存在(可能被占用),重启后系统会自动回收: %s",
+                    hiber,
+                )
+                return {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
+            return {"removed": 1 if hiber_size else 0, "freed": hiber_size,
+                    "errors": 0, "skipped": 0}
         # vss 等其他命令
         return {"removed": 1, "freed": 0, "errors": 0, "skipped": 0}
     except subprocess.TimeoutExpired:
@@ -3331,27 +3409,29 @@ class Cleaner:
         """
         res = delete_path(path, whitelist=self.whitelist,
                           onerror=self._collect_remove_error)
-        out = {"removed": res["removed"], "freed": res["freed"],
-               "errors": 0, "skipped": res.get("skipped", 0)}
-        # P0 安全:onerror 收集到的失败 = errors
-        self._last_remove_errors = getattr(self, "_last_remove_errors", 0)
-        if res["ok"]:
-            if self._last_remove_errors:
-                out["errors"] += self._last_remove_errors
-                self._last_remove_errors = 0
+        out = {"removed": res.get("removed", 0), "freed": res.get("freed", 0),
+               "recycled": res.get("recycled", 0),
+               "errors": res.get("errors", 0), "skipped": res.get("skipped", 0)}
+        if res.get("ok"):
             return out
-        if res["reason"] in _PROTECT_SKIP_REASONS:
+        if res.get("reason") in _PROTECT_SKIP_REASONS:
             out["skipped"] += 1
-            self.log(f"  跳过({res['reason']}): {path}")
+            self.log(f"  跳过({res['reason']}): {path}", "warn")
+        elif res.get("method") == "skipped":
+            out["skipped"] += 1
+            self.log(f"  跳过: {path} ({res.get('reason')})", "warn")
         else:
             out["errors"] += 1
-            self.log(f"  失败: {path} ({res['reason']})")
-            _logger.warning("删除失败 path=%s reason=%s", path, res["reason"])
+            self.log(f"  失败: {path} ({res.get('reason')})", "warn")
+            _logger.warning("删除失败 path=%s method=%s reason=%s hint=%s",
+                            path, res.get("method"), res.get("reason"),
+                            locked_app_hint(str(path)))
         return out
 
     def clean_paths(self, paths: list) -> dict:
         """把一批已定位的路径删掉(新 kind 复用)。返回统计 dict。"""
-        result = {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
+        result = {"removed": 0, "freed": 0, "recycled": 0,
+                  "errors": 0, "skipped": 0}
         for p in paths:
             if self._cancel.is_set():
                 break
@@ -3361,6 +3441,7 @@ class Cleaner:
             res = self._delete_one(ep)
             result["removed"] += res["removed"]
             result["freed"] += res["freed"]
+            result["recycled"] += res.get("recycled", 0)
             result["errors"] += res["errors"]
             result["skipped"] += res["skipped"]
         return result
@@ -3459,6 +3540,7 @@ class Cleaner:
         self._cancel.clear()
         self._pause.set()
         total_freed = 0
+        total_recycled = 0
         total_removed = 0
         total_errors = 0
         total_skipped = 0
@@ -3487,6 +3569,7 @@ class Cleaner:
                 r = self.clean_target(target)
                 total_removed += r["removed"]
                 total_freed += r["freed"]
+                total_recycled += r.get("recycled", 0)
                 total_errors += r["errors"]
                 total_skipped += r.get("skipped", 0)
                 kind = target.get("kind", "files")
@@ -3498,9 +3581,13 @@ class Cleaner:
                     else:
                         msg = f"  -> ⚙ 命令执行成功"
                 else:
-                    msg = f"  -> 删除 {r['removed']} 个,释放 {human_size(r['freed'])}"
+                    if r.get("recycled"):
+                        msg = (f"  -> 已移入回收站 {r['removed']} 个"
+                               f"(约 {human_size(r['recycled'])})")
+                    else:
+                        msg = f"  -> 删除 {r['removed']} 个,释放 {human_size(r['freed'])}"
                     if r.get("skipped"):
-                        msg += f",跳过 {r['skipped']} 个(白名单)"
+                        msg += f",跳过 {r['skipped']} 个(受保护/白名单)"
                     if r["errors"]:
                         msg += f",{r['errors']} 个失败"
                 self.log(msg)
@@ -3510,15 +3597,26 @@ class Cleaner:
 
         self.progress(1.0, "清理完成")
         self.log("=" * 60)
-        skip_msg = f",跳过 {total_skipped} 个(白名单)" if total_skipped else ""
+        skip_msg = f",跳过 {total_skipped} 个(受保护/白名单)" if total_skipped else ""
         err_msg = f",失败 {total_errors} 个" if total_errors else ""
-        self.log(
-            f"[清理] 完成,共删除 {total_removed} 个,释放 {human_size(total_freed)}"
-            f"{skip_msg}{err_msg}"
-        )
+        if total_recycled:
+            self.log(
+                f"[清理] 完成,共移入回收站 {total_removed} 个"
+                f"(约 {human_size(total_recycled)})"
+                f"{skip_msg}{err_msg}"
+            )
+            self.log("[清理] 提示:文件在回收站里,清空回收站后才会真正释放磁盘空间")
+        if total_freed:
+            self.log(
+                f"[清理] 已永久删除并释放 {human_size(total_freed)}"
+                f"{skip_msg}{err_msg}"
+            )
+        if not total_recycled and not total_freed:
+            self.log(f"[清理] 完成,未删除任何文件{skip_msg}{err_msg}")
         self.log("=" * 60)
         return {
             "removed": total_removed, "freed": total_freed,
+            "recycled": total_recycled,
             "errors": total_errors, "skipped": total_skipped,
         }
 
@@ -4868,6 +4966,25 @@ class CleanerTab:
         caution = [t for t in selected_targets if t["level"] == Level.CAUTION]
         advanced = [t for t in selected_targets if t["level"] == Level.ADVANCED]
 
+        # 1.4) 保护档案未加载(保守模式):一律禁止 advanced 档操作
+        #      (标准 §2.2.2 —— 没有保护名单时不做系统级破坏性操作)
+        if advanced and profile_conservative():
+            names = "、".join(t["name"] for t in advanced[:3])
+            more = f"等 {len(advanced)} 个" if len(advanced) > 3 else ""
+            self.log(
+                f"[保护] 本机保护档案未加载,已禁用 {len(advanced)} 个高级项: {names}{more}",
+                "warn",
+            )
+            messagebox.showwarning(
+                "保守模式",
+                "未加载 machine_profile.py,本次不执行任何高级系统操作。\n\n"
+                f"已跳过: {names}{more}",
+            )
+            advanced = []
+            selected_targets = [t for t in selected_targets
+                                if t["level"] != Level.ADVANCED]
+            selected = [t["id"] for t in selected_targets]
+
         # 1.5) 非管理员时,系统级高级项无法执行 —— 提前剔除并明确告知。
         #     exe 默认不再强制提权(启动不弹 UAC),所以这一步必须做,
         #     否则用户会一路确认到执行才失败,白等一场。
@@ -5046,11 +5163,21 @@ class CleanerTab:
                     self.log("  -> 回收站未清空(用户取消 / 清空失败 / 等待确认超时)", "warn")
 
             elapsed = time.time() - self._clean_start_ts
-            self.log(
-                f"🎉 清理完成!共释放 {human_size(result['freed'])},删除 {result['removed']} 个文件 "
-                f"(用时 {elapsed:.1f}s)",
-                "ok",
-            )
+            self._clean_result = dict(result or {})
+            recycled = int((result or {}).get("recycled", 0) or 0)
+            if recycled:
+                self.log(
+                    f"🎉 清理完成!已移入回收站 {result['removed']} 个文件"
+                    f"(约 {human_size(recycled)}),请清空回收站以真正释放空间 "
+                    f"(用时 {elapsed:.1f}s)",
+                    "ok",
+                )
+            else:
+                self.log(
+                    f"🎉 清理完成!共释放 {human_size(result['freed'])},"
+                    f"删除 {result['removed']} 个文件 (用时 {elapsed:.1f}s)",
+                    "ok",
+                )
         except Exception as e:
             self.log(f"清理出错: {e}", "err")
         finally:
@@ -5114,7 +5241,18 @@ class CleanerTab:
         self._refresh_list()
         self._refresh_disk()
         self._update_cleanable_summary()
-        messagebox.showinfo("完成", "清理完成!建议重启浏览器使缓存完全生效。")
+        recycled = int((getattr(self, "_clean_result", {}) or {}).get("recycled", 0) or 0)
+        if recycled:
+            messagebox.showinfo(
+                "完成",
+                f"清理完成!文件已移入回收站(约 {human_size(recycled)}),"
+                "请清空回收站以真正释放磁盘空间。\n\n"
+                "建议重启浏览器使缓存完全生效。",
+            )
+        else:
+            messagebox.showinfo(
+                "完成", "清理完成!建议重启浏览器使缓存完全生效。",
+            )
 
     def _on_cancel(self):
         if self.scanner:
@@ -6444,8 +6582,9 @@ def _print_profile(as_json: bool = False) -> None:
             "profile_version": _mp.PROFILE_VERSION,
             "built": _mp.PROFILE_BUILT,
             "note": _mp.PROFILE_NOTE,
-            "protect_prefixes": _mp.PROTECT_PREFIXES if hasattr(_mp, "PROTECT_PREFIXES") else [],
-            "allowlist": _mp.DELETE_ALLOWLIST if hasattr(_mp, "DELETE_ALLOWLIST") else [],
+            "protect_prefixes": _mp.protect_prefixes(),
+            "protect_prefixes_raw": _mp.PROTECT_PREFIXES if hasattr(_mp, "PROTECT_PREFIXES") else [],
+            "allowlist": _mp.allowlist_paths(),
             "machine_target_count": len(MACHINE_TARGET_IDS),
             "is_admin": is_admin(),
         }, ensure_ascii=False, indent=2))
@@ -6460,17 +6599,21 @@ def _print_profile(as_json: bool = False) -> None:
     print(f"  已识别应用: {', '.join(info.get('detected_apps') or []) or '(无)'}")
     print(f"  本机优化清理项: {len(MACHINE_TARGET_IDS)} 个")
     print(f"\n  说明: {_mp.PROFILE_NOTE}")
+    if profile_conservative():
+        print("  ⚠ 保守模式:保护档案未加载,拒绝一切删除,高级项已禁用")
+    # 打印**展开后**的路径(规则里写的是 %APPDATA% 这类变量,不是给用户看的最终路径)
     print(f"\n  保护路径前缀 ({len(_mp.protect_prefixes())} 条,一律不动):")
-    for p in (_mp.PROTECT_PREFIXES if hasattr(_mp, "PROTECT_PREFIXES") else [])[:20]:
+    for p in _mp.protect_prefixes()[:20]:
         print(f"    - {p}")
     if hasattr(_mp, "unresolved_prefixes"):
         unresolved = _mp.unresolved_prefixes()
         if unresolved:
-            print(f"  注意: {len(unresolved)} 条前缀含未解析变量,按「宁可保护不删」处理:")
+            print(f"  注意: {len(unresolved)} 条前缀的变量在本机解析不出来,"
+                  "按「宁可保护不删」处理:")
             for p in unresolved[:5]:
                 print(f"    ! {p}")
     print(f"\n  精确豁免 ({len(_mp.allowlist_paths())} 条,位于受保护目录下但允许删除):")
-    for p in (_mp.DELETE_ALLOWLIST if hasattr(_mp, "DELETE_ALLOWLIST") else [])[:20]:
+    for p in _mp.allowlist_paths()[:20]:
         print(f"    + {p}")
     print("=" * 64)
 
@@ -6559,6 +6702,17 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
     if not targets:
         print("没有匹配到任何清理项")
         return 2
+
+    # 保守模式(保护档案未加载)禁止 advanced 档操作(标准 §2.2.2)
+    if profile_conservative():
+        adv = [t["id"] for t in targets if t["level"] == Level.ADVANCED]
+        if adv:
+            targets = [t for t in targets if t["level"] != Level.ADVANCED]
+            print(f"⚠ 保守模式:保护档案未加载,已跳过 {len(adv)} 个高级项: "
+                  f"{', '.join(adv[:5])}")
+        if not targets:
+            print("保守模式下没有可执行的清理项")
+            return 2
 
     # 选非系统盘时,系统级命令项(DISM/休眠/卷影/cleanmgr)不执行
     if drive and drive != _SYSTEM_DRIVE:
@@ -6693,6 +6847,15 @@ def main():
     # 无 GUI 脚本化模式:优先于管理员检查。
     # 用户级缓存清理不需要提权(2026-10-22 的 52 GB 用户级清理就是这么跑的),
     # 只有 advanced 档(WinSxS / 组件存储)才需要提权。
+    if profile_conservative():
+        msg = _mp.PROFILE_NOTE
+        _logger.warning("保护档案未加载:%s", msg)
+        print("=" * 60)
+        print("  ⚠ 本机保护档案未加载,已进入保守模式")
+        print("    所有删除都会被拒绝,高级系统操作已禁用")
+        print(f"    {msg}")
+        print("=" * 60)
+
     _HEADLESS_FLAGS = ("--profile", "--scan", "--clean", "--headless")
     if any(f in sys.argv for f in _HEADLESS_FLAGS):
         try:

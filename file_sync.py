@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple, Any
 from fm_utils import (
-    get_file_info, get_file_hash, copy_file, delete_file, delete_directory,
+    get_file_info, get_file_hash, copy_file,
     should_ignore_file, format_timestamp, parse_ignore_patterns,
     compare_files
 )
