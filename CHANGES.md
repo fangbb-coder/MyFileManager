@@ -413,7 +413,7 @@ Linux 侧只验证「字符串归一化后被判定为系统目录」这一可�
 
 | # | 变更 | 影响 | 迁移方式 |
 |---|---|---|---|
-| 1 | **CLI 拒绝 advanced**：`--clean --level advanced|all --yes` 不再直接执行高级项，打印错误并以退出码 2 结束 | 定时任务/脚本里原本「一键清全部」的命令会失败 | 加 `--allow-advanced`；非管理员时系统级命令项仍会被剔除并打印清单 |
+| 1 | **CLI 拒绝 advanced**：`--clean --level advanced` 或 `--level all` 加 `--yes` 不再直接执行高级项，打印错误并以退出码 2 结束 | 定时任务/脚本里原本「一键清全部」的命令会失败 | 加 `--allow-advanced`；非管理员时系统级命令项仍会被剔除并打印清单 |
 | 2 | `--yes` 不再隐含「允许高级项」 | 同 #1 | 同上 |
 | 3 | CLI 非管理员只剔除 **command 类**高级项（原实现剔除全部 advanced） | 文件类高级项（如 `C:\$WINDOWS.~BT`）会尝试执行，受保护/无权限项逐个跳过并计入 skipped/errors | 无需迁移；要完全跳过高级项用 `--level safe|local|caution` |
 | 4 | 交互式 `--cli` 选项 1 默认只清非高级项 | 不再一键清 106 项（原包含 `dism_resetbase` / `vss_shadow_cleanup` / `hibernation_disable`） | 需要高级项时在提示处回答 `y`（仍需管理员权限） |

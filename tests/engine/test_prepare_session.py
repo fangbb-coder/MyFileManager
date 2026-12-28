@@ -128,7 +128,7 @@ class AdvancedGateTests(unittest.TestCase):
             session = cleaner.prepare_clean_session(
                 ["dism_resetbase"], confirm_advanced=lambda _adv: False)
         self.assertFalse(session.ok)
-        self.assertIn("--allow-advanced", session.message)
+        self.assertIn("取消", session.message)
 
     def test_non_admin_advanced_commands_are_dropped(self):
         with mock.patch.object(cleaner, "is_admin", return_value=False), \

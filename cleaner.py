@@ -3574,17 +3574,23 @@ def prepare_clean_session(ids=None, *, level=None, drive=None,
     advanced = [t for t in targets if t["level"] == Level.ADVANCED]
     if advanced:
         allowed = bool(allow_advanced)
+        via_ui_confirm = False
         if not allowed and confirm_advanced is not None:
+            via_ui_confirm = True
             try:
                 allowed = bool(confirm_advanced(advanced))
             except Exception:
                 allowed = False
         if not allowed:
             session.ok = False
-            session.message = (
-                f"本次包含 {len(advanced)} 个高级系统操作,已拒绝执行;"
-                "命令行需显式加 --allow-advanced(界面需逐项确认)"
-            )
+            if via_ui_confirm:
+                # GUI 路径:用户逐项确认时点了取消 / 拒绝建还原点
+                session.message = "已取消:高级项未通过逐项确认"
+            else:
+                session.message = (
+                    f"本次包含 {len(advanced)} 个高级系统操作,已拒绝执行;"
+                    "命令行需显式加 --allow-advanced(界面需逐项确认)"
+                )
             return session
 
     # 5) 还原点:有高级项就要求创建成功;管理员失败即中止(CLI 与 GUI 一致)
