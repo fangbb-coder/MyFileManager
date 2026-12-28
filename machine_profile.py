@@ -714,6 +714,17 @@ def validate_rules(*, strict_env: bool = False) -> None:
                         f"{label}[{idx}]: 本机无法解析变量 {raw!r}"
                         "(Windows 上必须可解析)"
                     )
+        # 本机清理项同样要参与严格校验:paths/roots/scan_roots 里的变量
+        # 解析不出来 = 该清理项在本机永远命中不到真实目录(静默失效)。
+        for spec in MACHINE_TARGETS:
+            tid = spec.get("id", "?")
+            for field in MACHINE_TARGET_FIELDS:
+                for raw in spec.get(field) or []:
+                    if has_unresolved_vars(expand(raw)):
+                        problems.append(
+                            f"MACHINE_TARGETS[{tid}].{field}: 本机无法解析变量 "
+                            f"{raw!r}(Windows 上必须可解析)"
+                        )
     if not PROTECT_PREFIXES:
         problems.append("PROTECT_PREFIXES 为空:空保护名单属于异常状态")
     unresolved = len(unresolved_prefixes())
