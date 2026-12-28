@@ -261,6 +261,16 @@ python cleaner.py --clean --drive D --level safe --yes
 python cleaner.py --clean --level local --yes
 python cleaner.py --clean --ids machine_wps_addon_pool,machine_app_cache_sweep --yes
 
+# 高级项必须显式放行(无 --allow-advanced 会被拒绝,退出码 2)
+python cleaner.py --clean --level advanced --allow-advanced --yes
+
+# 演练:只列「将删除什么」,不产生任何删除
+python cleaner.py --clean --level safe --dry-run
+python cleaner.py --clean --level safe --dry-run --json
+
+# 永久删除(不进回收站),无 --yes 时仍需交互确认
+python cleaner.py --clean --level local --policy purge --yes
+
 # 机器可读输出
 python cleaner.py --scan --json
 ```
@@ -273,10 +283,13 @@ python cleaner.py --scan --json
 | `--level` | `safe` / `local` / `caution` / `advanced` / `all` |
 | `--ids` | 指定清理项 id，逗号分隔 |
 | `--drive` | 目标磁盘（`D` / `D:` 均可），默认系统盘 |
+| `--policy` | `recycle`（默认，移入回收站）/ `purge`（永久删除，不可恢复）；非法值退出码 2 |
+| `--allow-advanced` | 允许执行 `advanced` 档（默认拒绝）；`--yes` 不隐含此项 |
+| `--dry-run` | 只输出 `would_delete` 清单与体量，不做任何删除 |
 | `--json` | 机器可读输出 |
-| `--yes` | 免确认 |
+| `--yes` | 免确认（不隐含允许高级项） |
 
-**无头模式不强制管理员**。用户级缓存清理不需要提权；只有 `advanced` 档（WinSxS / 组件存储）需要，非管理员运行时会**明确列出被跳过的项**并提示。
+**无头模式不强制管理员**。用户级缓存清理不需要提权；`advanced` 档默认**拒绝执行**，必须显式加 `--allow-advanced`（`--yes` 不隐含此项）。非管理员执行高级项时，系统级命令项（DISM / 休眠 / 卷影 / cleanmgr）会被剔除并打印清单，文件类高级项仍会尝试，受保护或无权限的项逐个跳过。
 
 > 打包后的 exe 是 `noconsole` 的，`sys.stdout` 为 `None`。已做兜底：输出自动重定向到 `%APPDATA%\GreenCleaner\headless-<时间戳>.txt`，并弹窗给出路径。
 

@@ -388,3 +388,55 @@ Linux 侧只验证「字符串归一化后被判定为系统目录」这一可�
 |---|---|---|
 | R1 | 盘符相对路径 `C:Windows\System32\x.dll`、`\\.\C:Windows\...` 未被拒 | `_hard_block_reason` 增加 `^[a-z]:(?![\\/])` 判定,返回 `盘符相对路径`(计入受保护跳过);补 4 类变体用例,正常绝对路径与 POSIX 路径不受影响 |
 | R2 | `\\?\Volume{…}`、`\\?\GLOBALROOT` 可绕过 | **已知限制,本批不修**,已记入 12.6 待办 |
+
+
+---
+
+## 13. 批次 2（P1）：GUI/CLI 一致性与数据丢失防护
+
+> 依据 `fix-plan.md` 批次 2 / `fix-standard.md` §1.1、§2.3、§3。提交链按 §8 拆分：
+> `refactor(engine)` → `feat(clean)` → `fix(sync)` → `test(fs)` → `docs`。
+
+### 13.1 修改点
+
+| 文件 | 改动 |
+|---|---|
+| `cleaner.py` | ① 新增 `CleanSession` + `prepare_clean_session()`：白名单只读一次、目标级筛选（非系统盘 command 项 / 保守模式 / 非管理员系统级高级项）、advanced 门禁、还原点硬约束，全部收在一处；② `Cleaner.__init__` 缺 `whitelist` 抛 `ValueError`，并新增 `policy` / `dry_run` 参数，`_delete_one` / `clean_wild_temp` 走 `delete_path(mode=..., dry_run=...)`；③ `delete_path` / `delete_paths` 增加 `dry_run` 透传；④ `CleanerTab._on_clean` 改为装配会话 + `_confirm_clean_session`（汇总确认）/`_confirm_advanced_targets`（逐项确认+还原点承诺）两个回调；⑤ `run_cli` 选项 1 默认只清非高级项；⑥ CLI 新增 `--policy` / `--dry-run` / `--allow-advanced`，`--json --dry-run` 输出 `would_delete`；⑦ `Card(tk.Frame)` 收进 `if TK_AVAILABLE:`，无 tkinter 时提供 `tk/messagebox` 占位（无 tkinter 可 `import cleaner` 并跑 `--scan --json`） |
+| `file_sync.py` | `sync_one_way` / `sync_two_way` 开头校验源目录；`_scan_files` 返回 `(files, errors)`（`get_file_info` 失败、`os.walk` 报错都记录）；errors 非空禁止 `sync_delete`（one_way 跳过删除、two_way 跳过差异判定）；`compare_directories` 同步解包；删除仍只经 `cleaner.delete_path` |
+| `fm_utils.py` | 无改动（`copy_file` 自批次 1 起已是「临时文件 + `os.replace`」原子实现，本次仅补用例） |
+| `tests/engine/` | 新增 `test_prepare_session.py`(25)、`test_sync_guard.py`(5)、`test_copy_atomic.py`(3) |
+| `tests/static/test_engine_import.py` | 新增：屏蔽 tkinter 后 `import cleaner` 与 `--scan --json` 必须成功 |
+| `tests/test_functional.py`、`tests/test_p0_fixes.py` | 旧脚本的 `Cleaner(...)` 构造补 `whitelist`（构造契约变更的必然结果） |
+| `README.md` | 命令行章节补 `--policy` / `--allow-advanced` / `--dry-run` 与迁移说明 |
+
+### 13.2 行为变更（用户可感知，含迁移方式）
+
+| # | 变更 | 影响 | 迁移方式 |
+|---|---|---|---|
+| 1 | **CLI 拒绝 advanced**：`--clean --level advanced|all --yes` 不再直接执行高级项，打印错误并以退出码 2 结束 | 定时任务/脚本里原本「一键清全部」的命令会失败 | 加 `--allow-advanced`；非管理员时系统级命令项仍会被剔除并打印清单 |
+| 2 | `--yes` 不再隐含「允许高级项」 | 同 #1 | 同上 |
+| 3 | CLI 非管理员只剔除 **command 类**高级项（原实现剔除全部 advanced） | 文件类高级项（如 `C:\$WINDOWS.~BT`）会尝试执行，受保护/无权限项逐个跳过并计入 skipped/errors | 无需迁移；要完全跳过高级项用 `--level safe|local|caution` |
+| 4 | 交互式 `--cli` 选项 1 默认只清非高级项 | 不再一键清 106 项（原包含 `dism_resetbase` / `vss_shadow_cleanup` / `hibernation_disable`） | 需要高级项时在提示处回答 `y`（仍需管理员权限） |
+| 5 | `Cleaner` 构造必须传 `whitelist` | 任何第三方脚本 `Cleaner(...)` 缺参会抛 `ValueError` | 用 `prepare_clean_session()` 或 `load_whitelist()` 取白名单后传入 |
+| 6 | 同步删除在「源目录不存在 / 扫描有失败项」时一律跳过 | 以前可能把目标端文件误删；现在会保留并写日志 | 无需迁移，修复数据丢失风险 |
+| 7 | 无 tkinter 环境可直接跑引擎与 `--scan/--clean` | 打包/CI 更稳 | 无需迁移 |
+
+> 删除默认策略仍为 **回收站**（批次 1 结论），`--policy purge` 需显式传参；`--policy` 非法值退出码 2。
+
+### 13.3 验收（Linux 沙箱实测）
+
+```
+python -m unittest discover -s tests -t .        # Ran 84 tests ... OK
+python cleaner.py --clean --level advanced --yes # 退出码 2 + 「需显式加 --allow-advanced」
+python cleaner.py --clean --level advanced --allow-advanced --dry-run
+                                                 # 「已跳过 5 项(需要管理员权限)」并列出 dism/hibernation/vss/cleanmgr
+python cleaner.py --scan --policy bogus          # 退出码 2
+python -c "import cleaner; print(len(cleaner.CLEAN_TARGETS))"   # 106(无 tkinter 环境)
+```
+
+未验证项（只能在 Windows 10/11 验证）：
+1. `--clean --ids user_temp --yes` 时白名单文件确实保留（回收站实际移动结果）；
+2. GUI 勾选高级项后逐项强确认 → 还原点创建 → 清理全流程与弹窗顺序；
+3. 管理员 + 高级项 + 关闭系统保护 → 还原点失败中止的界面提示；
+4. `--policy purge` 在 Windows 上的永久删除与回读确认；
+5. PyInstaller 打包产物（`cleaner.spec`）8 页冒烟与 `--scan/--clean`。
