@@ -31,6 +31,7 @@ class SyncEngine:
         self._processed_files = 0
         self._sync_log: List[str] = []
         self._current_file = ""
+        self._scan_errors: List[Dict[str, str]] = []   # 上次扫描失败项(含原因)
         self._log_file_handle: Optional[Any] = None
         self._log_file_path = ""  # 不额外写 log.txt，日志统一由主程序日志系统处理
         self._progress_callback: Optional[callable] = None
@@ -185,24 +186,32 @@ class SyncEngine:
         
         return not self._stop_requested
     
-    def _scan_files(self, root_dir: str, ignore_patterns: Optional[List[str]] = None, compute_hash: bool = False) -> Dict[str, Dict[str, Any]]:
-        """
-        扫描目录中的所有文件
-        
+    def _scan_files(self, root_dir: str, ignore_patterns: Optional[List[str]] = None,
+                    compute_hash: bool = False) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, str]]]:
+        """扫描目录中的所有文件。
+
+        返回 (files_info, errors):
+          errors 非空表示「有文件/目录没读到」,此时调用方**不得**执行
+          同步删除 —— 否则会把「读不到」误判成「源端没有」,删掉目标端的好文件。
+
         Args:
             root_dir: 根目录路径
             ignore_patterns: 忽略模式列表
             compute_hash: 是否计算文件哈希值
-        
-        Returns:
-            dict: 文件路径映射到文件信息的字典
         """
         files_info = {}
-        
+        errors: List[Dict[str, str]] = []
+
         if not os.path.exists(root_dir):
-            return files_info
-        
-        for dirpath, dirnames, filenames in os.walk(root_dir):
+            return files_info, errors
+
+        def _on_walk_error(exc):
+            errors.append({
+                "path": getattr(exc, "filename", None) or root_dir,
+                "reason": str(exc),
+            })
+
+        for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_on_walk_error):
             # 过滤掉应该忽略的文件
             for filename in filenames:
                 file_path = os.path.join(dirpath, filename)
@@ -210,8 +219,10 @@ class SyncEngine:
                     # 计算相对路径作为键
                     rel_path = os.path.relpath(file_path, root_dir)
                     file_info = get_file_info(file_path, compute_hash=compute_hash)
-                    if file_info:  # 添加检查，确保文件信息有效
+                    if file_info:  # 取不到信息(被占用/无权限)时记录错误,交由调用方决定
                         files_info[rel_path] = file_info
+                    else:
+                        errors.append({"path": file_path, "reason": "无法获取文件信息"})
             
             # 过滤掉应该忽略的目录
             dirnames[:] = [d for d in dirnames 
@@ -219,9 +230,9 @@ class SyncEngine:
             
             # 检查是否需要停止
             if self._stop_requested:
-                return {}
+                return {}, errors
         
-        return files_info
+        return files_info, errors
     
     def _scan_directories(self, root_dir: str, ignore_patterns: Optional[List[str]] = None) -> Set[str]:
         """
@@ -278,7 +289,14 @@ class SyncEngine:
             self._current_progress = 0
             self._processed_files = 0
             self._sync_log = []
-            
+            self._scan_errors = []
+
+            # 源目录必须存在且是目录:否则「源端 0 个文件」会被当成
+            # 「目标端全部多余」,sync_delete 会把目标目录清空(数据丢失)。
+            if not os.path.isdir(source_dir):
+                self._log_message(f"源目录不存在或不可访问,已中止同步: {source_dir}", "error")
+                return False
+
             self._log_message(f"开始同步: {source_dir} -> {dest_dir}")
             
             # 解析忽略模式
@@ -290,7 +308,7 @@ class SyncEngine:
             if not self._check_pause_stop():
                 return False
             
-            source_files = self._scan_files(source_dir, ignore_patterns)
+            source_files, source_errors = self._scan_files(source_dir, ignore_patterns)
             if self._stop_requested:
                 return False
             
@@ -298,9 +316,10 @@ class SyncEngine:
             if not self._check_pause_stop():
                 return False
             
-            dest_files = self._scan_files(dest_dir, ignore_patterns)
+            dest_files, dest_errors = self._scan_files(dest_dir, ignore_patterns)
             if self._stop_requested:
                 return False
+            self._scan_errors = list(source_errors) + list(dest_errors)
             
             # 计算总文件数（包括源文件处理和删除操作）
             delete_count = sum(1 for rel_path in dest_files if rel_path not in source_files)
@@ -335,7 +354,16 @@ class SyncEngine:
                 self._notify_progress()
             
             # 2. 同步删除（如果启用）- 删除多余的文件和文件夹
-            if sync_delete:
+            if sync_delete and self._scan_errors:
+                # 扫描不完整时「源端没有」可能只是「没读到」,绝不能据此删除目标
+                self._log_message(
+                    f"扫描有 {len(self._scan_errors)} 处失败(被占用/无权限),"
+                    f"为安全起见本次跳过同步删除",
+                    "warning",
+                )
+                for err in self._scan_errors[:5]:
+                    self._log_message(f"  未读到: {err['path']}: {err['reason']}", "warning")
+            elif sync_delete:
                 # 扫描源目录和目标目录的目录结构
                 source_dirs = self._scan_directories(source_dir, ignore_patterns)
                 dest_dirs = self._scan_directories(dest_dir, ignore_patterns)
@@ -416,7 +444,16 @@ class SyncEngine:
             self._current_progress = 0
             self._processed_files = 0
             self._sync_log = []
-            
+            self._scan_errors = []
+
+            for side, path in (("A", dir_a), ("B", dir_b)):
+                if not os.path.isdir(path):
+                    self._log_message(
+                        f"目录{side}不存在或不可访问,已中止双向同步: {path}",
+                        "error",
+                    )
+                    return False
+
             self._log_message(f"开始双向同步: {dir_a} ↔ {dir_b}")
             
             # 解析忽略模式
@@ -428,7 +465,7 @@ class SyncEngine:
             if not self._check_pause_stop():
                 return False
             
-            files_a = self._scan_files(dir_a, ignore_patterns)
+            files_a, errors_a = self._scan_files(dir_a, ignore_patterns)
             if self._stop_requested:
                 return False
             
@@ -436,9 +473,10 @@ class SyncEngine:
             if not self._check_pause_stop():
                 return False
             
-            files_b = self._scan_files(dir_b, ignore_patterns)
+            files_b, errors_b = self._scan_files(dir_b, ignore_patterns)
             if self._stop_requested:
                 return False
+            self._scan_errors = list(errors_a) + list(errors_b)
             
             # 计算总文件数
             self._total_files = len(files_a) + len(files_b)
@@ -507,7 +545,14 @@ class SyncEngine:
                 self._notify_progress()
             
             # 3. 同步删除（如果启用）- 优化后的安全策略
-            if sync_delete:
+            if sync_delete and self._scan_errors:
+                # 扫描不完整时不做任何「多余文件」判定(标准 §2.3)
+                self._log_message(
+                    f"扫描有 {len(self._scan_errors)} 处失败(被占用/无权限),"
+                    f"为安全起见本次跳过差异判定与同步删除",
+                    "warning",
+                )
+            elif sync_delete:
                 # 找出只在一个目录中存在的文件
                 only_in_a = set(rel_path for rel_path in files_a if rel_path not in files_b)
                 only_in_b = set(rel_path for rel_path in files_b if rel_path not in files_a)
@@ -637,10 +682,10 @@ class SyncEngine:
             ignore_patterns = parse_ignore_patterns(ignore_patterns)
         self._stop_requested = False
         self._pause_requested = False
-        files_a = self._scan_files(dir_a, ignore_patterns, compute_hash=compute_hash)
+        files_a, _errors_a = self._scan_files(dir_a, ignore_patterns, compute_hash=compute_hash)
         if self._stop_requested:
             return []
-        files_b = self._scan_files(dir_b, ignore_patterns, compute_hash=compute_hash)
+        files_b, _errors_b = self._scan_files(dir_b, ignore_patterns, compute_hash=compute_hash)
         if self._stop_requested:
             return []
 
