@@ -4190,7 +4190,56 @@ try:
     import tkinter as tk
     from tkinter import ttk, messagebox, scrolledtext, filedialog
 except ImportError:
+    # 无 tkinter(CI / Linux / 精简运行环境)时引擎仍必须可导入:
+    # tk/ttk 等名字保留为占位,只在 GUI 方法体内被引用,import 期不会解引用。
     TK_AVAILABLE = False
+
+    class _TkConstantShim:
+        """无 tkinter 时的 `tk` 占位:只提供控件状态常量。
+
+        GUI 方法里 `tk.NORMAL` 这类常量在 import 时不求值,但单测会在
+        无 tkinter 环境直接调用 `_clean_done` 等方法,因此这里补常量;
+        真正构造 widget(tk.Frame / tk.Tk ...)会抛带说明的 RuntimeError。
+        """
+
+        NORMAL = "normal"
+        DISABLED = "disabled"
+        ACTIVE = "active"
+        LEFT = "left"
+        RIGHT = "right"
+        TOP = "top"
+        BOTTOM = "bottom"
+        BOTH = "both"
+        X = "x"
+        Y = "y"
+        HORIZONTAL = "horizontal"
+        VERTICAL = "vertical"
+        WORD = "word"
+        END = "end"
+        W = "w"
+        E = "e"
+        N = "n"
+        S = "s"
+
+        def __getattr__(self, name):
+            raise RuntimeError(
+                f"当前环境没有 tkinter,无法使用 tk.{name}(仅引擎模式可用)"
+            )
+
+    tk = _TkConstantShim()
+    ttk = scrolledtext = filedialog = None
+
+    class _MessageBoxShim:
+        """无 tkinter 时的对话框桩:调用即报错,单测可用 mock.patch 替换。"""
+
+        @staticmethod
+        def _unavailable(*_args, **_kwargs):
+            raise RuntimeError("当前环境没有 tkinter,对话框不可用")
+
+        showinfo = showerror = showwarning = _unavailable
+        askyesno = askokcancel = askquestion = askretrycancel = _unavailable
+
+    messagebox = _MessageBoxShim()
 
 
 def make_styled_styles():
@@ -4354,25 +4403,32 @@ def flat_entry(parent, textvariable=None, font=None, **kw):
         **kw,
     )
 
-class Card(tk.Frame):
-    """微信风格卡片:白底 + 浅边框 + 内边距。
-    tkinter 不支持真圆角,用浅色 Frame 包一层模拟。
-    """
-    def __init__(self, parent, padding=14, **kw):
-        super().__init__(
-            parent,
-            bg=WC.BORDER_LIGHT,
-            **kw
-        )
-        self.inner = tk.Frame(self, bg=WC.CARD)
-        self.inner.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
-        # 内边距用一个空 Frame 实现
-        self.pad_frame = tk.Frame(self.inner, bg=WC.CARD)
-        self.pad_frame.pack(fill=tk.BOTH, expand=True, padx=padding, pady=padding)
+if TK_AVAILABLE:
+    class Card(tk.Frame):
+        """微信风格卡片:白底 + 浅边框 + 内边距。
+        tkinter 不支持真圆角,用浅色 Frame 包一层模拟。
+        """
+        def __init__(self, parent, padding=14, **kw):
+            super().__init__(
+                parent,
+                bg=WC.BORDER_LIGHT,
+                **kw
+            )
+            self.inner = tk.Frame(self, bg=WC.CARD)
+            self.inner.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+            # 内边距用一个空 Frame 实现
+            self.pad_frame = tk.Frame(self.inner, bg=WC.CARD)
+            self.pad_frame.pack(fill=tk.BOTH, expand=True, padx=padding, pady=padding)
 
-    def add(self, widget_class, **kw):
-        """添加一个子 widget 到 padding frame。"""
-        return widget_class(self.pad_frame, **kw)
+        def add(self, widget_class, **kw):
+            """添加一个子 widget 到 padding frame。"""
+            return widget_class(self.pad_frame, **kw)
+else:  # pragma: no cover - 无 tkinter 环境
+    class Card:  # type: ignore[no-redef]
+        """无 tkinter 时的占位类:保证 `cleaner.Card` 这个名字仍然存在。"""
+
+        def __init__(self, *_args, **_kwargs):
+            raise RuntimeError("当前环境没有 tkinter,GUI 组件不可用")
 
 
 def _button_palette(kind):
