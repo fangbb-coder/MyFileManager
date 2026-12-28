@@ -3062,18 +3062,20 @@ def _merge_delete_stats(stats: dict, res: dict, path) -> None:
 
 
 def delete_path(path, *, mode: str = None, whitelist: dict = None,
-                onerror=None) -> dict:
+                onerror=None, dry_run: bool = False) -> dict:
     """兼容包装:单路径删除,返回 dict(内部统一走 delete_one)。
 
     保留 `mode=` / `whitelist=` 旧签名是为了让既有调用方与测试平滑过渡;
     语义与 delete_one 完全一致 —— whitelist 只增不减,不存在绕过硬保护的口子。
+    dry_run=True 时只统计体量,不做任何删除。
     """
-    res = delete_one(path, policy=mode, ctx=DeleteContext(whitelist=whitelist))
+    res = delete_one(path, policy=mode,
+                     ctx=DeleteContext(whitelist=whitelist, dry_run=dry_run))
     return res.as_dict()
 
 
 def delete_paths(paths, *, mode: str = None, whitelist: dict = None,
-                 workers: int = 8) -> dict:
+                 workers: int = 8, dry_run: bool = False) -> dict:
     """兼容包装:批量删除,返回聚合 dict(内部统一走 delete_many)。"""
     stats = {"ok": 0, "mode": "", "removed": 0, "freed": 0, "recycled": 0,
              "skipped": 0, "blocked": 0, "errors": 0, "failed": []}
@@ -3083,7 +3085,7 @@ def delete_paths(paths, *, mode: str = None, whitelist: dict = None,
         use_policy = DELETE_MODE_PERMANENT
     stats["mode"] = use_policy
     for res in delete_many(paths, policy=use_policy,
-                           ctx=DeleteContext(whitelist=whitelist)):
+                           ctx=DeleteContext(whitelist=whitelist, dry_run=dry_run)):
         _merge_delete_stats(stats, res.as_dict(), res.path)
     return stats
 
@@ -3429,6 +3431,184 @@ def _run_command_target(target: dict) -> dict:
         return {"removed": 0, "freed": 0, "errors": 1, "skipped": 0}
 
 
+# ====================== 统一会话准备(标准 §3) ======================
+# 「选哪些项 / 是否放行高级项 / 要不要还原点 / 用哪个删除策略」只能有一段实现:
+# GUI(CleanerTab._on_clean)与 CLI(_run_headless_inner / run_cli)都走
+# prepare_clean_session(),禁止任一端自建 Cleaner 而漏传白名单。
+
+
+def _resolve_level(level):
+    """把 'safe' / Level.SAFE 统一成 Level;None 或 'all' 返回 None。"""
+    if level is None or isinstance(level, Level):
+        return level
+    text = str(level).strip().lower()
+    if not text or text == "all":
+        return None
+    for item in Level:
+        if item.value == text:
+            return item
+    raise ValueError(f"未知档位: {level}(可选 safe|local|caution|advanced|all)")
+
+
+@dataclass
+class CleanSession:
+    """一次清理会话的装配结果(标准 §3.1)。
+
+    ok=False 时 message 给出拒绝/取消原因,调用方**不得**再执行删除;
+    targets 只包含真正会执行的项,skipped 逐条说明被剔除的项与原因。
+    """
+
+    targets: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)     # [{id, name, reason}]
+    whitelist: dict = field(default_factory=dict)
+    policy: str = DELETE_MODE_TRASH
+    needs_restore_point: bool = False
+    restore_point_ok: bool = False
+    is_admin: bool = False
+    advanced: list = field(default_factory=list)
+    ok: bool = True
+    message: str = ""
+
+    @property
+    def ids(self) -> list:
+        return [t["id"] for t in self.targets]
+
+
+def _describe_skipped(skipped: list) -> list:
+    """把 {id,name,reason} 汇总成一行行可打印文案(GUI/CLI 共用同一句)。"""
+    lines = []
+    for reason in dict.fromkeys(item["reason"] for item in skipped):
+        group = [item for item in skipped if item["reason"] == reason]
+        names = "、".join(item["name"] for item in group[:3])
+        more = f" 等 {len(group)} 项" if len(group) > 3 else ""
+        lines.append(f"⚠ 已跳过 {len(group)} 项({reason}):{names}{more}")
+    return lines
+
+
+def prepare_clean_session(ids=None, *, level=None, drive=None,
+                          policy=DeletePolicy.RECYCLE, allow_advanced=False,
+                          ui_confirm=None, confirm_advanced=None,
+                          dry_run=False, log=None) -> CleanSession:
+    """装配一次清理会话(GUI / CLI 唯一入口)。
+
+    ids:            目标 id 列表;为空时按 level 选
+    level:          'safe'/'local'/'caution'/'advanced'/'all'
+    drive:          目标磁盘(非系统盘时剔除 command 类系统级操作)
+    policy:         DeletePolicy.RECYCLE(默认) / PURGE;必须显式给出
+    allow_advanced: 是否允许执行 advanced 档;默认 False
+    ui_confirm:     GUI 的「汇总确认」回调,收到 session;返回 False 即取消
+    confirm_advanced: GUI 的「逐项强确认」回调,收到 advanced 列表;返回 False 即取消
+    dry_run:        True 时只装配、不创建还原点(供 --dry-run 使用)
+    """
+    say = log or (lambda *_a, **_kw: None)
+    session = CleanSession(policy=_resolve_policy(policy))
+    session.is_admin = is_admin()
+
+    try:
+        lv = _resolve_level(level)
+    except ValueError as exc:
+        session.ok = False
+        session.message = str(exc)
+        return session
+
+    want = {str(x).strip() for x in (ids or []) if str(x).strip()}
+    targets = list(CLEAN_TARGETS)
+    if want:
+        targets = [t for t in targets if t["id"] in want]
+    elif lv is not None:
+        targets = [t for t in targets if t["level"] == lv]
+
+    if not targets:
+        session.ok = False
+        session.message = "没有匹配到任何清理项"
+        return session
+
+    # 1) 白名单:整个会话只读一次,Cleaner 必须拿到同一个 dict
+    session.whitelist = load_whitelist()
+    ext_n = len(session.whitelist.get("extensions") or [])
+    pre_n = len(session.whitelist.get("path_prefixes") or [])
+    if ext_n or pre_n:
+        say(f"[白名单] 已启用:{ext_n} 个扩展名,{pre_n} 个路径前缀")
+    else:
+        say("[白名单] 0 条(默认扩展名已启用)")
+
+    # 2) 目标级筛选:非系统盘的 command 项、保守模式、非管理员的系统级高级项
+    target_drive = normalize_drive(drive) if drive else None
+    kept = []
+    for t in targets:
+        reason = ""
+        if target_drive and target_drive != _SYSTEM_DRIVE and _target_is_system_only(t):
+            reason = f"系统级操作仅对 {_SYSTEM_DRIVE} 盘生效"
+        elif profile_conservative() and t["level"] == Level.ADVANCED:
+            reason = "保守模式:保护档案未加载"
+        elif (not session.is_admin and t["level"] == Level.ADVANCED
+              and _target_is_system_only(t)):
+            reason = "需要管理员权限"
+        if reason:
+            session.skipped.append({"id": t["id"], "name": t["name"], "reason": reason})
+        else:
+            kept.append(t)
+    targets = kept
+    for line in _describe_skipped(session.skipped):
+        say(line)
+    if not targets:
+        session.ok = False
+        session.message = "筛选后没有可执行的清理项(全部需要更高权限或已被剔除)"
+        return session
+
+    session.targets = targets
+
+    # 3) 界面汇总确认(GUI 专用;CLI 用 --yes / 交互确认)
+    if ui_confirm is not None:
+        try:
+            if not ui_confirm(session):
+                session.ok = False
+                session.message = "用户取消"
+                return session
+        except Exception as exc:                       # 任务边界:交互异常一律中止
+            session.ok = False
+            session.message = f"确认交互失败: {exc}"
+            return session
+
+    # 4) 高级项门禁:默认拒绝,只认 --allow-advanced 或 GUI 逐项强确认
+    advanced = [t for t in targets if t["level"] == Level.ADVANCED]
+    if advanced:
+        allowed = bool(allow_advanced)
+        if not allowed and confirm_advanced is not None:
+            try:
+                allowed = bool(confirm_advanced(advanced))
+            except Exception:
+                allowed = False
+        if not allowed:
+            session.ok = False
+            session.message = (
+                f"本次包含 {len(advanced)} 个高级系统操作,已拒绝执行;"
+                "命令行需显式加 --allow-advanced(界面需逐项确认)"
+            )
+            return session
+
+    # 5) 还原点:有高级项就要求创建成功;管理员失败即中止(CLI 与 GUI 一致)
+    session.advanced = advanced
+    session.needs_restore_point = bool(advanced)
+    if advanced and not dry_run:
+        say("[备份] 高级项清理前创建系统还原点 ...")
+        session.restore_point_ok = bool(create_restore_point())
+        if not session.restore_point_ok:
+            if session.is_admin:
+                session.ok = False
+                session.message = (
+                    "高级项清理前必须先创建还原点,但创建失败,已中止"
+                    "(请检查系统保护是否开启)"
+                )
+                return session
+            # 非管理员无法创建还原点(VSS 需要提权);剩下的高级文件项仍可尝试
+            say("⚠ 还原点创建失败(非管理员无法创建);"
+                "高级文件项会继续,受保护/无权限的项会被逐个跳过")
+        else:
+            say("[备份] 还原点已创建")
+    return session
+
+
 class Scanner:
     def __init__(self, log_callback=None, progress_callback=None, drive: str = None):
         self.log = log_callback or print
@@ -3547,13 +3727,22 @@ class Scanner:
 
 class Cleaner:
     def __init__(self, log_callback=None, progress_callback=None, whitelist=None,
-                 drive: str = None):
+                 drive: str = None, policy=None, dry_run: bool = False):
+        # 标准 §3.2.1:白名单必须显式加载。「没传 = 无白名单」是安全漏洞,
+        # 所以这里直接抛异常,强制调用方走 prepare_clean_session() / load_whitelist()。
+        if whitelist is None:
+            raise ValueError(
+                "Cleaner 必须传入 whitelist(标准 §3.2.1):"
+                "请先 load_whitelist() 或经 prepare_clean_session() 装配会话"
+            )
         self.log = log_callback or print
         self.progress = progress_callback or (lambda *a, **kw: None)
         self._cancel = threading.Event()
         self._pause = threading.Event()
         self._pause.set()
-        self.whitelist = whitelist  # dict 或 None
+        self.whitelist = whitelist
+        self.policy = _resolve_policy(policy)
+        self.dry_run = bool(dry_run)
         # 目标磁盘:与 Scanner 保持一致,保证「扫描看到的」和「删掉的」是同一批路径
         self.drive = normalize_drive(drive) if drive else None
 
@@ -3584,8 +3773,9 @@ class Cleaner:
         保护校验、回收站/永久删除的取舍全部由 delete_path 负责,
         这里只做计数与提示,不再自己判断「能不能删」。
         """
-        res = delete_path(path, whitelist=self.whitelist,
-                          onerror=self._collect_remove_error)
+        res = delete_path(path, mode=self.policy, whitelist=self.whitelist,
+                          onerror=self._collect_remove_error,
+                          dry_run=self.dry_run)
         out = {"removed": res.get("removed", 0), "freed": res.get("freed", 0),
                "recycled": res.get("recycled", 0),
                "errors": res.get("errors", 0), "skipped": res.get("skipped", 0)}
@@ -3682,7 +3872,8 @@ class Cleaner:
             return result
         paths = [p for p in scan.get("paths", [])
                  if not self._cancel.is_set()]
-        stats = delete_paths(paths, whitelist=self.whitelist)
+        stats = delete_paths(paths, mode=self.policy, whitelist=self.whitelist,
+                             dry_run=self.dry_run)
         result["removed"] += stats["removed"]
         result["freed"] += stats["freed"]
         result["skipped"] += stats["skipped"]
@@ -3725,11 +3916,15 @@ class Cleaner:
 
         self.log("=" * 60)
         self.log(f"[清理] 开始,共 {len(targets)} 个清理项")
-        if self.whitelist and (self.whitelist.get("extensions") or self.whitelist.get("path_prefixes")):
-            self.log(
-                f"[白名单] 已启用:{len(self.whitelist.get('extensions', []))} 个扩展名,"
-                f"{len(self.whitelist.get('path_prefixes', []))} 个路径前缀"
-            )
+        wl = self.whitelist or {}
+        ext_n = len(wl.get("extensions") or [])
+        pre_n = len(wl.get("path_prefixes") or [])
+        if ext_n or pre_n:
+            self.log(f"[白名单] 已启用:{ext_n} 个扩展名,{pre_n} 个路径前缀")
+        else:
+            # 标准 §3.2.1:白名单为空也必须留痕,避免「到底有没有保护」说不清
+            self.log("[白名单] 0 条(默认扩展名已启用)")
+        self.log(f"[删除方式] {delete_action_text(self.policy)}")
         self.log("=" * 60)
 
         for idx, target in enumerate(targets, 1):
@@ -4191,7 +4386,7 @@ try:
     from tkinter import ttk, messagebox, scrolledtext, filedialog
 except ImportError:
     # 无 tkinter(CI / Linux / 精简运行环境)时引擎仍必须可导入:
-    # tk/ttk 等名字保留为占位,只在 GUI 方法体内被引用,import 期不会解引用。
+    # tk/ttk 等名字保留为 None,只在 GUI 方法体内被引用,import 期不会解引用。
     TK_AVAILABLE = False
 
     class _TkConstantShim:
@@ -5181,53 +5376,60 @@ class CleanerTab:
             if not messagebox.askyesno("未扫描", "还没扫描过,是否直接清理?"):
                 return
 
-        # 按 level 分类
-        selected_targets = [t for t in CLEAN_TARGETS if t["id"] in selected]
         drive = self._selected_drive()
-        # 选非系统盘时,系统级命令项(DISM/休眠/卷影)不执行
-        if drive != _SYSTEM_DRIVE:
-            skipped_system = [t for t in selected_targets if _target_is_system_only(t)]
-            if skipped_system:
-                selected_targets = [t for t in selected_targets
-                                    if not _target_is_system_only(t)]
-                selected = [t["id"] for t in selected_targets]
-                self.log(
-                    f"[磁盘] 目标为 {drive} 盘,已跳过 {len(skipped_system)} 个"
-                    f"系统级操作(仅对系统盘生效)", "warn",
-                )
-        local = [t for t in selected_targets if t["level"] == Level.LOCAL]
-        caution = [t for t in selected_targets if t["level"] == Level.CAUTION]
-        advanced = [t for t in selected_targets if t["level"] == Level.ADVANCED]
+        # 会话装配:白名单加载、目标级筛选、高级项门禁、还原点全部在引擎里,
+        # GUI 只负责把「用户勾选 / 逐项确认 / 汇总确认」这三步接进回调。
+        session = prepare_clean_session(
+            selected,
+            drive=drive,
+            policy=get_delete_mode(),
+            ui_confirm=self._confirm_clean_session,
+            confirm_advanced=self._confirm_advanced_targets,
+            log=lambda msg, *a, **k: self.log(msg, "info"),
+        )
+        if not session.ok:
+            if session.message and session.message != "用户取消":
+                self.log(f"[中止] {session.message}", "warn")
+                messagebox.showwarning("已中止", session.message)
+            return
 
-        # 1.4) 保护档案未加载(保守模式):一律禁止 advanced 档操作
-        #      (标准 §2.2.2 —— 没有保护名单时不做系统级破坏性操作)
-        if advanced and profile_conservative():
-            names = "、".join(t["name"] for t in advanced[:3])
-            more = f"等 {len(advanced)} 个" if len(advanced) > 3 else ""
-            self.log(
-                f"[保护] 本机保护档案未加载,已禁用 {len(advanced)} 个高级项: {names}{more}",
-                "warn",
-            )
-            messagebox.showwarning(
-                "保守模式",
-                "未加载 machine_profile.py,本次不执行任何高级系统操作。\n\n"
-                f"已跳过: {names}{more}",
-            )
-            advanced = []
-            selected_targets = [t for t in selected_targets
-                                if t["level"] != Level.ADVANCED]
-            selected = [t["id"] for t in selected_targets]
+        self.busy = True
+        self.scan_btn.config(state=tk.DISABLED)
+        self.clean_btn.config(state=tk.DISABLED)
+        self.cancel_btn.config(state=tk.NORMAL)
+        self._set_drive_enabled(False)
+        # 没有高级项时,「清理前创建还原点」勾选项才需要单独处理
+        # (有高级项时 prepare_clean_session 已强制创建并要求成功)
+        if self.create_restore_var.get() and not session.needs_restore_point:
+            self.set_status("正在创建系统还原点...", 0)
+            self.log("[备份] 创建系统还原点 ...", "info")
+            if create_restore_point():
+                self.log("  -> 还原点已创建", "ok")
+            else:
+                self.log("  -> 还原点创建失败(继续清理)", "warn")
+        self.cleaner = Cleaner(
+            log_callback=lambda *a, **kw: self.log(a[0] if a else ""),
+            progress_callback=lambda *a, **kw: self.set_status(
+                a[1] if len(a) > 1 else "", a[0] if a else 0
+            ),
+            whitelist=session.whitelist,
+            drive=drive,
+            policy=session.policy,
+        )
+        threading.Thread(target=self._clean_worker, args=(session.ids,), daemon=True).start()
 
-        # 1.5) 非管理员时,系统级高级项无法执行 —— 提前剔除并明确告知。
-        #     exe 默认不再强制提权(启动不弹 UAC),所以这一步必须做,
-        #     否则用户会一路确认到执行才失败,白等一场。
-        if advanced and not is_admin():
-            blocked = [t for t in advanced if _target_is_system_only(t)]
-            if blocked:
-                names = "、".join(t["name"] for t in blocked[:3])
-                more = f"等 {len(blocked)} 个" if len(blocked) > 3 else ""
+    def _confirm_clean_session(self, session) -> bool:
+        """会话装配的「汇总确认」回调:先告知被剔除的项,再列清理清单。"""
+        grouped = {}
+        for item in session.skipped:
+            grouped.setdefault(item["reason"], []).append(item)
+        drive = self._selected_drive()
+        for reason, items in grouped.items():
+            names = "、".join(i["name"] for i in items[:3])
+            more = f"等 {len(items)} 个" if len(items) > 3 else ""
+            if reason.startswith("需要管理员权限"):
                 self.log(
-                    f"[权限] 当前非管理员,已跳过 {len(blocked)} 个系统级操作: {names}{more}",
+                    f"[权限] 当前非管理员,已跳过 {len(items)} 个系统级操作: {names}{more}",
                     "warn",
                 )
                 messagebox.showwarning(
@@ -5237,17 +5439,32 @@ class CleanerTab:
                     f"如需执行,请右键 exe 选择「以管理员身份运行」后重试。\n"
                     f"（其余用户级清理项不受影响。）",
                 )
-                advanced = [t for t in advanced if not _target_is_system_only(t)]
-                selected_targets = [t for t in selected_targets
-                                    if not _target_is_system_only(t)]
-                selected = [t["id"] for t in selected_targets]
+            elif reason.startswith("保守模式"):
+                self.log(
+                    f"[保护] 保护档案未加载,已禁用 {len(items)} 个高级项: {names}{more}",
+                    "warn",
+                )
+                messagebox.showwarning(
+                    "保守模式",
+                    "未加载 machine_profile.py,本次不执行任何高级系统操作。\n\n"
+                    f"已跳过: {names}{more}",
+                )
+            elif reason.startswith("系统级操作仅对"):
+                self.log(
+                    f"[磁盘] 目标为 {drive} 盘,已跳过 {len(items)} 个"
+                    f"系统级操作(仅对系统盘生效)",
+                    "warn",
+                )
 
-        # 2) 第一道确认:列出包含的谨慎/高级项 + 总可清理体积
+        targets = session.targets
+        local = [t for t in targets if t["level"] == Level.LOCAL]
+        caution = [t for t in targets if t["level"] == Level.CAUTION]
+        advanced = [t for t in targets if t["level"] == Level.ADVANCED]
         total_freed = sum(self.scan_results.get(t["id"], {}).get("size", 0)
-                          for t in selected_targets)
-        msg = f"将清理 {len(selected)} 个项目,预计可释放 {human_size(total_freed)}。\n\n"
+                          for t in targets)
+        msg = f"将清理 {len(targets)} 个项目,预计可释放 {human_size(total_freed)}。\n\n"
         msg += f"目标磁盘: {drive} 盘\n"
-        msg += f"删除方式: {delete_action_text()}\n"
+        msg += f"删除方式: {delete_action_text(session.policy)}\n"
         if local:
             names = "、".join(t["name"] for t in local[:3])
             more = f"等 {len(local)} 个" if len(local) > 3 else ""
@@ -5261,62 +5478,15 @@ class CleanerTab:
             more = f"等 {len(advanced)} 个" if len(advanced) > 3 else ""
             msg += f"▲ 包含高级系统操作: {names}{more}\n"
         msg += "\n是否继续?"
-        if not messagebox.askyesno("确认清理", msg):
-            return
+        return messagebox.askyesno("确认清理", msg)
 
-        # 2) 高级项二次确认:逐项弹专属对话框
-        #    - hibernation_disable / vss_shadow_cleanup:详细告警
-        #    - 其他高级项:要求输入 DELETE
-        for t in advanced:
+    def _confirm_advanced_targets(self, advanced_targets) -> bool:
+        """高级项逐项强确认(会话装配回调),并确认还原点承诺。"""
+        for t in advanced_targets:
             if not self._confirm_advanced_target(t):
                 self.log(f"[取消] 用户在高级项 {t['name']} 二次确认时取消", "warn")
-                return
-
-        # 3) 还原点硬约束:任何 advanced 操作前必须先 create_restore_point 成功
-        if advanced and not self._ensure_restore_point_before_advanced(advanced):
-            return
-
-        # 4) 还原点(用户在勾选项外,只要选了 caution 也尝试建)
-        if self.create_restore_var.get() or advanced:
-            self.set_status("正在创建系统还原点...", 0)
-            self.log("[备份] 创建系统还原点 ...", "info")
-            if create_restore_point():
-                self.log("  -> 还原点已创建", "ok")
-            else:
-                if advanced and is_admin():
-                    # 管理员 + 高级项 + 还原点失败 → 不允许继续
-                    self.log("  -> ✗ 还原点创建失败,高级操作中止", "err")
-                    messagebox.showerror(
-                        "无法继续",
-                        "高级项清理前必须先创建还原点,但还原点创建失败。\n"
-                        "可能原因:系统保护已关闭。",
-                    )
-                    return
-                if advanced:
-                    # 非管理员:创建不了还原点,但文件类高级项仍可尝试
-                    # (权限不足的条目会被逐个记为失败,不会中断整体流程)。
-                    self.log(
-                        "  -> ⚠ 还原点创建失败(当前非管理员权限无法创建);"
-                        "高级项中的受保护文件将因权限不足被跳过",
-                        "warn",
-                    )
-                else:
-                    self.log("  -> 还原点创建失败(继续清理)", "warn")
-
-        self.busy = True
-        self.scan_btn.config(state=tk.DISABLED)
-        self.clean_btn.config(state=tk.DISABLED)
-        self.cancel_btn.config(state=tk.NORMAL)
-        self._set_drive_enabled(False)
-        self.cleaner = Cleaner(
-            log_callback=lambda *a, **kw: self.log(a[0] if a else ""),
-            progress_callback=lambda *a, **kw: self.set_status(
-                a[1] if len(a) > 1 else "", a[0] if a else 0
-            ),
-            whitelist=load_whitelist(),
-            drive=drive,
-        )
-        threading.Thread(target=self._clean_worker, args=(selected,), daemon=True).start()
+                return False
+        return self._ensure_restore_point_before_advanced(advanced_targets)
 
     def _confirm_advanced_target(self, target) -> bool:
         """高级项二次确认。返回 True 表示用户确认继续。"""
@@ -6742,11 +6912,29 @@ def run_cli():
     if choice == "1":
         sc = Scanner(log_callback=lambda *a, **kw: print(*a))
         sc.scan_all()
-        confirm = _safe_input("\n确认清理? (y/N) > ", "n").strip().lower()
+        # 标准 §3.2.6:不再一键清全部 106 项(含 dism /resetbase 这类不可逆操作)。
+        # 默认只清非高级项,高级项必须显式回答 y 才纳入,且仍要求管理员权限。
+        include_adv = _safe_input(
+            "\n是否包含高级系统操作(DISM / 休眠 / 卷影,默认否)? (y/N) > ", "n"
+        ).strip().lower() == "y"
+        sel_ids = [t["id"] for t in CLEAN_TARGETS
+                   if include_adv or t["level"] != Level.ADVANCED]
+        session = prepare_clean_session(
+            sel_ids, allow_advanced=include_adv,
+            log=lambda msg, *a, **kw: print(msg),
+        )
+        if not session.ok:
+            print(f"[中止] {session.message}")
+            return
+        confirm = _safe_input(
+            f"\n将清理 {len(session.targets)} 项,确认清理? (y/N) > ", "n"
+        ).strip().lower()
         if confirm == "y":
-            Cleaner(log_callback=lambda *a, **kw: print(*a)).clean_all(
-                [t["id"] for t in CLEAN_TARGETS]
-            )
+            Cleaner(
+                log_callback=lambda *a, **kw: print(*a),
+                whitelist=session.whitelist,
+                policy=session.policy,
+            ).clean_all(session.ids)
     elif choice == "2":
         path = _safe_input("扫描目录 > ", ".").strip() or "."
         try:
@@ -6909,6 +7097,42 @@ def run_headless(argv: list) -> int:
                     pass
 
 
+def _print_usage():
+    """无头模式用法(新增参数集中在这里,避免两处文案漂移)。"""
+    print("用法: cleaner.py [--profile] [--scan] [--clean] "
+          "[--level safe|local|caution|advanced|all] [--ids a,b] "
+          "[--drive D] [--policy recycle|purge] [--allow-advanced] "
+          "[--dry-run] [--json] [--yes]")
+
+
+def _level_text(target) -> str:
+    """取 target 的档位文本(兼容 CleanTarget 的 Level 与测试用的裸 dict)。"""
+    value = target["level"]
+    return getattr(value, "value", value)
+
+
+def _would_delete_items(scanner_results: dict, targets: list) -> tuple:
+    """把扫描结果整理成「将要删除的清单」(dry-run 专用,不做任何删除)。"""
+    items = []
+    total_bytes = 0
+    commands = []
+    for t in targets:
+        r = scanner_results.get(t["id"], {}) or {}
+        kind = t.get("kind", "files")
+        action = "run_command" if kind == "command" else "delete"
+        items.append({
+            "id": t["id"], "name": t["name"], "level": _level_text(t),
+            "kind": kind, "action": action,
+            "size": r.get("size", 0), "files": r.get("files", 0),
+            "paths": list(r.get("paths") or []),
+        })
+        if action == "run_command":
+            commands.append(t["id"])
+        else:
+            total_bytes += r.get("size", 0) or 0
+    return items, total_bytes, commands
+
+
 def _run_headless_inner(argv: list, as_json: bool) -> int:
     def arg(name, default=None):
         if name in argv:
@@ -6925,10 +7149,18 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
     want_scan = "--scan" in argv or want_clean
     if not want_scan:
         _print_profile(False)
-        print("\n用法: cleaner.py [--profile] [--scan] [--clean] "
-              "[--level safe|local|caution|advanced|all] [--ids a,b] "
-              "[--drive D] [--json] [--yes]")
+        print()
+        _print_usage()
         return 0
+
+    dry_run = "--dry-run" in argv
+    allow_advanced = "--allow-advanced" in argv
+    policy_arg = str(arg("--policy", DELETE_MODE_TRASH)).strip().lower()
+    if policy_arg not in DELETE_MODES:
+        print(f"错误: 未知 --policy 值: {policy_arg}"
+              f"(可选 {', '.join(DELETE_MODES)})")
+        _print_usage()
+        return 2
 
     drive = normalize_drive(arg("--drive", "")) if "--drive" in argv else None
 
@@ -6941,71 +7173,66 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
         print("没有匹配到任何清理项")
         return 2
 
-    # 保守模式(保护档案未加载)禁止 advanced 档操作(标准 §2.2.2)
-    if profile_conservative():
-        adv = [t["id"] for t in targets if t["level"] == Level.ADVANCED]
-        if adv:
-            targets = [t for t in targets if t["level"] != Level.ADVANCED]
-            print(f"⚠ 保守模式:保护档案未加载,已跳过 {len(adv)} 个高级项: "
-                  f"{', '.join(adv[:5])}")
-        if not targets:
-            print("保守模式下没有可执行的清理项")
-            return 2
-
-    # 选非系统盘时,系统级命令项(DISM/休眠/卷影/cleanmgr)不执行
-    if drive and drive != _SYSTEM_DRIVE:
-        system_only = [t["id"] for t in targets if _target_is_system_only(t)]
-        if system_only:
-            targets = [t for t in targets if not _target_is_system_only(t)]
-            if not as_json:
-                print(f"⚠ 目标为 {drive} 盘,已跳过 {len(system_only)} 个"
-                      f"系统级操作(仅对系统盘生效): {', '.join(system_only)}")
-
-    # 非管理员时跳过需要提权的 advanced 项,并明确告知
-    admin = is_admin()
-    skipped_admin = []
-    if not admin:
-        need_admin = [t for t in targets if t["level"] == Level.ADVANCED]
-        if need_admin:
-            skipped_admin = [t["id"] for t in need_admin]
-            targets = [t for t in targets if t["level"] != Level.ADVANCED]
-            if not as_json:
-                print(f"⚠ 当前非管理员,已跳过 {len(skipped_admin)} 个高级项: "
-                      f"{', '.join(skipped_admin)}")
-                print("  (用管理员身份运行可执行系统级清理)")
-
     def _log(*a, **kw):
         if not as_json:
             print(*a, **kw)
 
+    def _say(msg):
+        if not as_json:
+            print(msg)
+
+    # 会话装配与 GUI 完全同源:白名单加载、目标级筛选、高级项门禁、还原点。
+    # 纯扫描不设门禁(只看不删),--clean 才按 --allow-advanced 判定。
+    session = prepare_clean_session(
+        [t["id"] for t in targets],
+        drive=drive,
+        policy=policy_arg,
+        allow_advanced=(allow_advanced if want_clean else True),
+        dry_run=(dry_run or not want_clean),
+        log=_say,
+    )
+    if not session.ok:
+        if as_json:
+            print(json.dumps({"error": session.message}, ensure_ascii=False))
+        else:
+            print(f"错误: {session.message}")
+            if "高级" in session.message:
+                _print_usage()
+        return 2
+
     sc = Scanner(log_callback=_log, drive=drive)
-    sc.scan_all([t["id"] for t in targets])
+    sc.scan_all(session.ids)
 
     target_drive = drive or _SYSTEM_DRIVE
     total = sum(r.get("size", 0) for r in sc.results.values())
-    if as_json:
-        payload = {
-            "disk": get_disk_usage(target_drive),
-            "drive": target_drive,
-            "total_cleanable": total,
-            "skipped_admin_only": skipped_admin,
-            "results": {
-                tid: {
-                    "name": next((t["name"] for t in targets if t["id"] == tid), tid),
-                    "level": next((t["level"].value for t in targets if t["id"] == tid), ""),
-                    "source": next((t.get("source", "builtin") for t in targets
-                                    if t["id"] == tid), "builtin"),
-                    "size": r.get("size", 0),
-                    "files": r.get("files", 0),
-                    "exists": r.get("exists", False),
-                }
-                for tid, r in sc.results.items()
-            },
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        if not want_clean:
-            return 0
-    else:
+    skipped_admin = [s["id"] for s in session.skipped
+                     if s["reason"].startswith("需要管理员权限")]
+
+    payload = {
+        "disk": get_disk_usage(target_drive),
+        "drive": target_drive,
+        "total_cleanable": total,
+        "policy": session.policy,
+        "dry_run": bool(dry_run),
+        "allow_advanced": bool(allow_advanced),
+        "skipped_admin_only": skipped_admin,
+        "skipped": list(session.skipped),
+        "results": {
+            tid: {
+                "name": next((t["name"] for t in session.targets if t["id"] == tid), tid),
+                "level": next((_level_text(t) for t in session.targets
+                               if t["id"] == tid), ""),
+                "source": next((t.get("source", "builtin") for t in session.targets
+                                if t["id"] == tid), "builtin"),
+                "size": r.get("size", 0),
+                "files": r.get("files", 0),
+                "exists": r.get("exists", False),
+            }
+            for tid, r in sc.results.items()
+        },
+    }
+
+    if not want_clean and not as_json:
         print("\n" + "=" * 64)
         print(f"  目标磁盘: {target_drive} 盘")
         print(f"  可清理合计: {human_size(total)}")
@@ -7013,29 +7240,63 @@ def _run_headless_inner(argv: list, as_json: bool) -> int:
         for tid, r in sorted(sc.results.items(), key=lambda kv: -kv[1].get("size", 0)):
             if r.get("size", 0) <= 0:
                 continue
-            t = next((x for x in targets if x["id"] == tid), None)
+            t = next((x for x in session.targets if x["id"] == tid), None)
             name = t["name"] if t else tid
-            lv = t["level"].value if t else ""
+            lv = _level_text(t) if t else ""
             mark = "★" if (t and t.get("source") == "machine") else " "
             print(f"  {mark} {name:<28} {human_size(r['size']):>10}  [{lv}]")
         print("=" * 64)
-
-    if not want_clean:
         return 0
 
+    if dry_run:
+        would, would_bytes, commands = _would_delete_items(sc.results, session.targets)
+        payload["would_delete"] = would
+        payload["would_delete_bytes"] = would_bytes
+        payload["would_run_commands"] = commands
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        print("\n" + "=" * 64)
+        print("  演练模式(--dry-run):不会删除任何文件")
+        print(f"  目标磁盘: {target_drive} 盘")
+        print(f"  删除方式: {delete_action_text(session.policy)}")
+        print("=" * 64)
+        for item in would:
+            if item["size"] <= 0 and item["action"] == "delete":
+                continue
+            tag = "⚙ 将执行命令" if item["action"] == "run_command" else "将删除"
+            print(f"  {item['name']:<28} {human_size(item['size']):>10}  "
+                  f"{tag}  [{item['level']}]")
+        print("=" * 64)
+        print(f"  合计将删除: {human_size(would_bytes)}")
+        if commands:
+            print(f"  另将执行 {len(commands)} 个系统命令: {', '.join(commands)}")
+        return 0
+
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if not want_clean:
+            return 0
+
     if "--yes" not in argv:
+        if session.policy == DELETE_MODE_PERMANENT:
+            _say(f"\n⚠ 删除方式:{delete_action_text(session.policy)}")
         ans = _safe_input("\n确认清理? (y/N) > ", "n").strip().lower()
         if ans != "y":
             print("已取消")
             return 0
+    elif session.policy == DELETE_MODE_PERMANENT:
+        _say(f"⚠ 永久删除:本次删除不可恢复({len(session.ids)} 项)")
 
     before = get_disk_usage(target_drive)["free"]
-    cl = Cleaner(log_callback=_log, drive=drive)
-    stats = cl.clean_all([t["id"] for t in targets])
+    cl = Cleaner(log_callback=_log, drive=drive,
+                 whitelist=session.whitelist, policy=session.policy)
+    stats = cl.clean_all(session.ids)
     after = get_disk_usage(target_drive)["free"]
     if as_json:
-        print(json.dumps({"clean": stats, "free_before": before,
-                          "free_after": after}, ensure_ascii=False, indent=2))
+        print(json.dumps({"clean": stats, "policy": session.policy,
+                          "free_before": before, "free_after": after},
+                         ensure_ascii=False, indent=2))
     else:
         print(f"\n完成:释放 {human_size(stats.get('freed', 0))},"
               f"{target_drive} 盘可用 {human_size(before)} → {human_size(after)}")

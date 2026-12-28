@@ -256,7 +256,8 @@ class DeleteEntryTests(_BaseTest):
 
     def test_engine_clean_paths_uses_entry(self):
         f = _write(self.tmp / "cache" / "e.bin", 12)
-        engine = cleaner.Cleaner(log_callback=lambda *a, **k: None)
+        engine = cleaner.Cleaner(log_callback=lambda *a, **k: None,
+                                 whitelist=cleaner.load_whitelist())
         fake = _FakeTrash()
         with self.trash_env(fake):
             stats = engine.clean_paths([str(f)])

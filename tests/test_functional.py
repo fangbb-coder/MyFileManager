@@ -164,7 +164,7 @@ def main():
             (tmpd / f"f_{i}.bin").write_bytes(b"x" * 1024)
 
         c = Cleaner(log_callback=lambda *a, **kw: None,
-                    whitelist=None)
+                    whitelist=cleaner.load_whitelist())
         res = c.clean_target({
             "id": "test1", "name": "files",
             "paths": [str(tmpd)], "level": "safe", "desc": "",
@@ -184,7 +184,8 @@ def main():
         old_t = time.time() - 30 * 86400
         os.utime(tmpd / "old_log.log", (old_t, old_t))
 
-        c = Cleaner(log_callback=lambda *a, **kw: None)
+        c = Cleaner(log_callback=lambda *a, **kw: None,
+                    whitelist=cleaner.load_whitelist())
         res = c.clean_target({
             "id": "test_wild", "kind": "wild_temp",
             "roots": [str(tmpd)], "patterns": ["*.tmp", "*.log"],
@@ -220,7 +221,8 @@ def main():
     # ===================== Cleaner.clean_target - command 类型(AllowedCommand 白名单) =====================
     section("Cleaner.clean_target - command 类型(白名单拒绝)")
 
-    c = Cleaner(log_callback=lambda *a, **kw: None)
+    c = Cleaner(log_callback=lambda *a, **kw: None,
+                whitelist=cleaner.load_whitelist())
 
     # P0 安全 3.3.0:不再接受 target["command"] 任意 list 透传
     # 任意非白名单 id 应被拒绝,errors=1,不动系统
@@ -376,7 +378,8 @@ def main():
     # ===================== 命令清理 vs 文件清理结果对比 =====================
     section("command kind scan/clean 对比")
 
-    c2 = Cleaner(log_callback=lambda *a, **kw: None)
+    c2 = Cleaner(log_callback=lambda *a, **kw: None,
+                 whitelist=cleaner.load_whitelist())
     # scan 不执行命令,只是估算
     estimate = scanner.scan_target({
         "id": "hibernation_disable", "kind": "command",
@@ -525,7 +528,7 @@ def main():
         # 3) Cleaner 试图清理 windows.old —— 但 Cleaner.clean_target 本身不拦截 advanced
         #    (advanced 拦截在 CleanerTab GUI 层),所以此处应能成功清理
         #    这一项验证的是:fake windows.old 目录确实被 Cleaner 删掉
-        cl = Cleaner(log_callback=lambda *a, **kw: None, whitelist=None)
+        cl = Cleaner(log_callback=lambda *a, **kw: None, whitelist={})
         fake_old = paths["windows_old"]
         if fake_old.exists():
             # 写一个占位文件让 remove 有意义
