@@ -288,36 +288,38 @@ delete_path(...) / delete_paths(...)                           # 兼容包装(�
 
 ### 12.4 先红后绿证据
 
-**红（改前代码 `git archive HEAD` + 新测试）**
+**红（上一版代码 `git archive HEAD` + 本批新测试）**
 
 ```
-$ python -m unittest tests.test_p0_fixes          # 30 个用例
-Ran 30 tests ... FAILED (failures=8, errors=3)
-  ERROR test_atomic_copy_keeps_old_file_on_failure / test_engine_clean_paths_uses_entry
-  ERROR test_null_profile_is_conservative
-  FAIL  test_hard_block_roots_and_system_dirs (C:/Windows、C:/Program Files、//server/share ...)
-  FAIL  test_clean_done_mentions_recycle_bin（旧文案没有「请清空回收站」）
+$ python -m unittest tests.test_p0_fixes          # 41 个用例
+Ran 41 tests ... FAILED (failures=22, errors=1)
+  FAIL  HardBlockNormalizationTests（C:/Windows/../Windows/System32/x.dll、\\?\C:\Windows\...
+        等 12 个变体未归一化 → 未被拒绝）
+  FAIL  HardBlockNormalizationTests.test_legit_targets_not_blocked（8 个既有清理目标被误封）
+  FAIL  CleanTargetsStillWorkTests（dx_shader / wer_reports / defender_* / bitlog 永久 0 删除）
+  FAIL  ProfileValidationTests.test_invalid_roots_rejected / test_no_phantom_supports_field
+  ERROR ConservativeBannerTests（旧实现横幅在 row=3,且无 profile_diagnostic）
 
-$ python -m unittest tests.static.test_single_delete_entry
-FAILED (failures=2)
-  FAIL test_fm_utils_has_no_delete_api: fm_utils.delete_file 必须删除
-  FAIL test_no_delete_outside_entry: cleaner.py:3160 _run_command_target().unlink
+$ python -m unittest tests.static.test_single_delete_entry   # 5 个用例
+Ran 5 tests ... OK
+  （上一版已是单入口;dist 断言在非 git 目录自动跳过,故为 0 失败）
 ```
 
-**绿（本次代码）**
+**绿（本批代码）**
 
 ```
 $ python -m unittest discover -s tests -t .       # 含 static 门禁
-Ran 34 tests ... OK
+Ran 46 tests ... OK
 
-$ python tests/test_all.py            === 68 passed, 4 failed ===
+$ python tests/test_all.py            === 69 passed, 3 failed ===
 $ python tests/test_functional.py     通过: 94    失败: 2
 $ python tests/test_machine_profile.py === 30 passed, 5 failed ===
-$ python tests/test_folder_compare.py 通过: 26    失败: 1
+$ python tests/test_folder_compare.py 通过: 27    失败: 0
 $ python tests/test_dir_compare.py    通过: 46    失败: 0
 ```
 
-改造前后失败项**逐条一致**（均为 Linux 沙箱无 `ctypes.windll`、无回收站 API、无真实 tkinter 控件所致）。
+剩余失败项均为 Linux 沙箱限制：`ctypes.windll` 缺失（2 个 GUI 用例）、`get_disk_usage` 需要真实 C 盘（1 个）。
+`test_folder_compare` 的「识别内容不同」用例依赖文件时间戳，基线偶发 26/1，本批实测 27/0，未改动用例本身。
 
 ### 12.5 Windows 实测记录
 
@@ -340,4 +342,19 @@ $ python tests/test_dir_compare.py    通过: 46    失败: 0
 3. 真实多行/超长路径与管理员权限下的删除、`C:\Windows\Temp` 等实际清理目标在 Windows 上的可删性。
 4. PyInstaller 打包（`cleaner.spec` 未改动，`build.bat` 未执行）。
 5. Windows 上 `validate_rules(strict_env=True)` 的实际通过情况（Linux 上相关变量不存在，只验证了「未知变量必报错」与 fail-closed 兜底）。
-6. `test_folder_compare.py` 的「识别内容不同」偶发失败（改动前基线同样存在，属既有不稳定用例，本批未处理）。
+6. `test_folder_compare.py` 的「识别内容不同」依赖文件时间戳，基线偶发 26/1，本批实测 27/0（用例未改动）。
+7. 8.3 短名（`PROGRA~1`）与目录联接/junction 的归一化：代码走 `GetLongPathNameW`，但 Linux 无法验证实际效果。
+
+
+### 12.7 复检（batch1-recheck）整改记录
+
+| 编号 | 问题 | 整改 |
+|---|---|---|
+| E1 | 路径未归一化即可绕过系统目录拒绝 | `_norm_key` 先剥 `\\?\` 前缀，再用 `ntpath.normcase(ntpath.normpath(...))`（Windows 形态）或 `os.path.normcase/normpath`（POSIX 形态）归一化，`..` / `.` / 混用斜杠 / 大小写全部收敛；8.3 短名在含 `~` 时用 `GetLongPathNameW` 解析 |
+| E2 | `System32` / `ProgramData` 整子树禁删，6 个既有目标永久 0 删除 | 精确放行 `_SYSTEM_CLEANUP_ALLOW`（dx_shader、bitlog、RtBackup、wer_reports、defender_history/localcopy/quarantine），其余 System32 / ProgramData 子树仍拒绝。**影响面**：这 6 个清理目标恢复可删；`C:\ProgramData\Microsoft\Crypto`、`System32\config` 等敏感路径仍被拒绝（有测试覆盖） |
+| E3 | `dist/C_Cleaner.exe` 是旧引擎产物被强加入库 | `git rm --cached dist/C_Cleaner.exe`（`.gitignore` 早已忽略 `dist/*.exe`），新增静态断言 `test_dist_is_not_tracked`：`git ls-files dist/` 必须为空 |
+| E4 | 启动校验漏 `roots`/`scan_roots`、校验假键 `supports`、异常被吞 | 校验字段改为 `MACHINE_TARGET_FIELDS = ("paths", "roots", "scan_roots")`；生产在 Windows 上启用 `strict_env`；`cleaner` 捕获异常后保留 `_PROFILE_IMPORT_ERROR` 并经 `profile_diagnostic()` 输出到日志 / CLI / UI |
+| E5 | 保守模式横幅在底部（`row=3`） | 改为 `next_row` 动态行序：0=横幅、1=页头、2=内容、3=底部；横幅同时展示校验诊断首行 |
+| E6 | 文档红绿数字与实测不符、`expand_path` 注释过期 | 本节数字按实测重写；`cleaner.py` 中「%ROAMING% 别名」注释已改为当前变量规则 |
+
+附带修复：`sanitize_path_prefixes` 的 `..` 检测改为先统一斜杠再拆段（原先在 Linux 上会放行 `..\windows\system32`），`test_all` 因此由 68/4 变为 69/3。
