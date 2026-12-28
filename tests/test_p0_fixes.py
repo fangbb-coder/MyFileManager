@@ -522,6 +522,15 @@ class HardBlockNormalizationTests(unittest.TestCase):
             "C:/Program Files (x86)/x.exe",
             "//server/share",
             "C:/",
+            # 设备/长路径前缀
+            r"\\.\C:\Windows\System32\x.dll",
+            r"//?/C:/Windows/System32/x.dll",
+            r"\\?\UNC\server\share",
+            # 分量尾随空格 / 尾随点(Win32 解析时会丢弃)
+            "C:\\Windows\\System32 \\x.dll",
+            "C:\\Windows\\System32.\\x.dll",
+            "C:/Windows/System32 /config/SAM",
+            "C:/ProgramData ./Microsoft/Crypto/keys/x",
         ]
         for path in cases:
             with self.subTest(path=path):
@@ -611,6 +620,41 @@ class ProfileValidationTests(unittest.TestCase):
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v
+
+    def test_strict_env_covers_machine_targets(self):
+        """E4:paths/roots/scan_roots 也要参与 strict_env 校验。"""
+        spec = {"id": "unresolved_target", "paths": [r"%APPDATA%\\x"]}
+        saved = {k: os.environ.pop(k, None) for k in _ENV_KEYS}
+        try:
+            with mock.patch.object(mp, "MACHINE_TARGETS",
+                                   list(mp.MACHINE_TARGETS) + [spec]):
+                with self.assertRaises(ValueError) as ctx:
+                    mp.validate_rules(strict_env=True)
+            message = str(ctx.exception)
+            self.assertIn("unresolved_target", message)
+            self.assertIn("paths", message)
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_profile_state_distinguishes_missing_and_invalid(self):
+        """E5:缺失与校验失败必须给出不同说明。"""
+        self.assertTrue(hasattr(cleaner, "profile_missing"))
+        self.assertTrue(hasattr(cleaner, "profile_note"))
+        with mock.patch.object(cleaner, "_PROFILE_LOAD_STATE", "invalid"), \
+                mock.patch.object(cleaner, "_PROFILE_IMPORT_ERROR",
+                                  "ValueError: PROTECT_PREFIXES[3]: 含非标准变量"), \
+                mock.patch.object(cleaner, "_mp", cleaner._NullProfile()):
+            note = cleaner.profile_note()
+            self.assertIn("校验失败", note)
+            self.assertIn("PROTECT_PREFIXES[3]", note)
+            self.assertNotIn("未找到", note)
+        with mock.patch.object(cleaner, "_PROFILE_LOAD_STATE", "missing"), \
+                mock.patch.object(cleaner, "_PROFILE_IMPORT_ERROR", ""), \
+                mock.patch.object(cleaner, "_mp", cleaner._NullProfile()):
+            note = cleaner.profile_note()
+            self.assertIn("未找到", note)
 
     def test_diagnostic_available(self):
         self.assertTrue(hasattr(cleaner, "profile_diagnostic"))
