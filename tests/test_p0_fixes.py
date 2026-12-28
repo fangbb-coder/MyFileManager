@@ -503,5 +503,130 @@ class PolicyTextTests(unittest.TestCase):
             self.assertNotIn("删除默认移入回收站，可恢复。", source)
 
 
+# ====================== 5. 复检 E1/E2/E4/E5 回归 ======================
+
+class HardBlockNormalizationTests(unittest.TestCase):
+    """E1:先归一化(.. / . / 长路径前缀 / 大小写)再判定系统目录。"""
+
+    def test_variants_are_blocked(self):
+        cases = [
+            "C:/Windows/../Windows/System32/x.dll",
+            "C:/./Windows/System32/x.dll",
+            "C:/Windows/Temp/../../Windows/System32/x.dll",
+            r"\\?\C:\Windows\System32\x.dll",
+            r"C:\Windows\System32\..\System32\x.dll",
+            "c:/windows/system32/X.DLL",
+            "C:\\Windows\\System32\\",
+            "C:/ProgramData",
+            "C:/Program Files/x.exe",
+            "C:/Program Files (x86)/x.exe",
+            "//server/share",
+            "C:/",
+        ]
+        for path in cases:
+            with self.subTest(path=path):
+                self.assertNotEqual("", cleaner.delete_block_reason(path),
+                                    f"{path} 未被拒绝")
+
+    def test_legit_targets_not_blocked(self):
+        """E2:既有清理目标必须仍可清理(不能一刀切封死整子树)。"""
+        for path in (
+            r"C:\Windows\Temp\a.tmp",
+            r"C:\Windows\SoftwareDistribution\Download\x.cab",
+            r"C:\Windows\System32\DriverStore\Temp\x.tmp",
+            r"C:\Windows\System32\bitslogfile.txt",
+            r"C:\ProgramData\Microsoft\Windows\WER\ReportQueue\a.wer",
+            r"C:\ProgramData\Microsoft\Windows Defender\Scans\History\x.db",
+            r"C:\ProgramData\Microsoft\Windows Defender\LocalCopy\x.bin",
+            r"C:\ProgramData\Microsoft\Windows Defender\Quarantine\ResourceData\x",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual("", cleaner.delete_block_reason(path))
+
+    def test_sensitive_paths_still_blocked(self):
+        for path in (r"C:\ProgramData\Microsoft\Crypto\keys\x",
+                     r"C:\Windows\System32\config\SAM",
+                     r"C:\Program Files\App\a.exe"):
+            with self.subTest(path=path):
+                self.assertEqual("系统关键目录", cleaner.delete_block_reason(path))
+
+
+class CleanTargetsStillWorkTests(_BaseTest):
+    """E2:这 6 个目标曾被过度封锁成永久 0 删除。"""
+
+    AFFECTED = ("dx_shader", "wer_reports", "defender_history",
+                "defender_localcopy", "defender_quarantine", "bitlog")
+
+    def test_affected_targets_are_not_hard_blocked(self):
+        seen = set()
+        for target in cleaner.CLEAN_TARGETS:
+            if target.id not in self.AFFECTED:
+                continue
+            seen.add(target.id)
+            for raw in target.paths or []:
+                path = str(cleaner.expand_path(raw))
+                with self.subTest(target=target.id, path=path):
+                    self.assertEqual("", cleaner.delete_block_reason(path),
+                                     f"{target.id} 仍被硬拒绝:{path}")
+        self.assertEqual(set(self.AFFECTED), seen, "清理项 id 变了,测试需同步")
+
+    def test_protected_file_inside_target_still_kept(self):
+        """能删 ≠ 全删:目标目录里的 .env 依然受保护。"""
+        env_file = _write(self.tmp / "wer" / ".env")
+        junk = _write(self.tmp / "wer" / "a.wer")
+        self.assertEqual("白名单", cleaner.delete_block_reason(str(env_file)))
+        self.assertEqual("", cleaner.delete_block_reason(str(junk)))
+
+
+class ProfileValidationTests(unittest.TestCase):
+    """E4:校验 paths/roots/scan_roots;生产启用 strict_env;诊断不丢。"""
+
+    def test_invalid_roots_rejected(self):
+        spec = {"id": "bad_roots", "roots": ["%NOT_EXIST%\\x"], "paths": []}
+        with mock.patch.object(mp, "MACHINE_TARGETS", list(mp.MACHINE_TARGETS) + [spec]):
+            with self.assertRaises(ValueError) as ctx:
+                mp.validate_rules()
+        self.assertIn("bad_roots", str(ctx.exception))
+        self.assertIn("NOT_EXIST", str(ctx.exception))
+
+    def test_invalid_scan_roots_rejected(self):
+        spec = {"id": "bad_scan", "scan_roots": ["%NOT_EXIST%\\y"], "paths": []}
+        with mock.patch.object(mp, "MACHINE_TARGETS", list(mp.MACHINE_TARGETS) + [spec]):
+            with self.assertRaises(ValueError):
+                mp.validate_rules()
+
+    def test_phantom_supports_not_validated(self):
+        spec = {"id": "fake_supports", "supports": ["%NOT_EXIST%\\z"], "paths": []}
+        with mock.patch.object(mp, "MACHINE_TARGETS", list(mp.MACHINE_TARGETS) + [spec]):
+            mp.validate_rules()          # 该键不参与校验,不应抛错
+
+    def test_strict_env_wired_for_windows(self):
+        source = Path(mp.__file__).read_text("utf-8")
+        self.assertIn('strict_env=(sys.platform == "win32")', source)
+        saved = {k: os.environ.pop(k, None) for k in _ENV_KEYS}
+        try:
+            with self.assertRaises(ValueError):
+                mp.validate_rules(strict_env=True)
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_diagnostic_available(self):
+        self.assertTrue(hasattr(cleaner, "profile_diagnostic"))
+        self.assertIsInstance(cleaner.profile_diagnostic(), str)
+
+
+class ConservativeBannerTests(unittest.TestCase):
+    """E5:保守模式横幅必须在顶部并带诊断。"""
+
+    def test_banner_is_top_row(self):
+        source = (Path(cleaner.__file__).parent / "ui" / "app.py").read_text("utf-8")
+        self.assertIn("next_row", source)
+        self.assertNotIn("banner.grid(row=3", source,
+                         "横幅不能落在底部行(旧实现是 row=3)")
+        self.assertIn("profile_diagnostic", source)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

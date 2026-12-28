@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import ast
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -28,7 +29,6 @@ ENTRY_PRIMITIVES = {
     ("cleaner.py", "safe_remove_file", "unlink"),
     ("cleaner.py", "atomic_copy", "remove"),          # 只清理自己写的临时文件
     ("cleaner.py", "_delete_collected", "rmdir"),
-    ("cleaner.py", "_rm", "rmdir"),                   # _delete_collected 的内嵌 helper
     ("cleaner.py", "_delete_collected", "rmtree"),
     ("cleaner.py", "safe_remove_dir", "rmtree"),
     ("cleaner.py", "_prune_empty_dirs", "rmdir"),
@@ -55,7 +55,7 @@ class _DeletionVisitor(ast.NodeVisitor):
     def __init__(self, relpath: str):
         self.relpath = relpath
         self.stack = []
-        self.calls = []          # [(函数名, 方法名, 行号)]
+        self.calls = []          # [(函数调用链, 方法名, 行号)]
 
     def visit_FunctionDef(self, node):
         self.stack.append(node.name)
@@ -72,8 +72,7 @@ class _DeletionVisitor(ast.NodeVisitor):
         elif isinstance(func, ast.Name):
             attr = func.id
         if attr in DELETING_ATTRS:
-            self.calls.append((self.stack[-1] if self.stack else "<module>",
-                               attr, node.lineno))
+            self.calls.append((tuple(self.stack) or ("<module>",), attr, node.lineno))
         self.generic_visit(node)
 
 
@@ -87,10 +86,12 @@ class SingleDeleteEntryGate(unittest.TestCase):
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             visitor = _DeletionVisitor(relpath)
             visitor.visit(tree)
-            for func, attr, lineno in visitor.calls:
-                if (relpath, func, attr) in ENTRY_PRIMITIVES:
+            for chain, attr, lineno in visitor.calls:
+                # 白名单按「文件 + 调用链任意一层 + 方法名」匹配:
+                # 同名函数出现在别处不会被放行,内嵌 helper 也能覆盖。
+                if any((relpath, func, attr) in ENTRY_PRIMITIVES for func in chain):
                     continue
-                offenders.append(f"{relpath}:{lineno} {func}().{attr}")
+                offenders.append(f"{relpath}:{lineno} {'>'.join(chain)}.{attr}")
         self.assertEqual(
             [], offenders,
             "删除入口之外出现了删除调用(标准 §1.1):\n  "
@@ -123,6 +124,21 @@ class SingleDeleteEntryGate(unittest.TestCase):
             self.assertNotIn("move_to_recycle_bin(", source,
                              f"{relpath} 仍直连回收站 API")
             self.assertNotIn("os.remove(", source, f"{relpath} 仍有入口外删除")
+
+    def test_dist_is_not_tracked(self):
+        """E3:打包产物不得入库(dist/ 只随 Release 交付)。"""
+        try:
+            out = subprocess.run(
+                ["git", "ls-files", "dist/"], cwd=str(REPO_ROOT),
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.skipTest(f"git 不可用,跳过边界断言: {exc}")
+        if out.returncode != 0:
+            self.skipTest("当前目录不是 git 仓库,跳过边界断言")
+        tracked = [line for line in out.stdout.splitlines() if line.strip()]
+        self.assertEqual([], tracked,
+                         "dist/ 不允许纳入版本库:\n  " + "\n  ".join(tracked))
 
     def test_entry_api_present(self):
         """标准 §1.1 要求的数据结构与两个函数必须存在。"""
