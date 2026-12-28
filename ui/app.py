@@ -91,32 +91,50 @@ class MainWindow:
         main = tk.Frame(self.root, bg=WC.BG)
         main.grid(row=0, column=1, sticky="nsew")
         main.columnconfigure(0, weight=1)
-        main.rowconfigure(1, weight=1)
 
-        self.header = Header(main, core, *PAGE_META["overview"])
-        self.header.grid(row=0, column=0, sticky="ew", padx=(tokens.XL, tokens.XL),
-                         pady=(tokens.LG, tokens.SM))
-
-        # 保护档案缺失时(保守模式)顶部常驻告警:不提示就等于让用户以为还能正常清理
+        # 行序:0=保守模式横幅(最顶) / 1=页头 / 2=内容(伸缩) / 3=底部状态
+        next_row = 0
         if getattr(core, "profile_conservative", lambda: False)():
+            # 保护档案缺失时必须置顶常驻:不提示就等于让用户以为还能正常清理。
+            # 诊断信息(含校验报错的条目编号)一并显示,不能只剩「未加载」一句。
+            diagnostic = ""
+            try:
+                diagnostic = str(core.profile_diagnostic() or "").strip()
+            except Exception:
+                diagnostic = ""
+            text = ("⚠ 本机保护档案未加载:已进入保守模式,所有删除都会被拒绝,"
+                    "高级系统操作已禁用。详见日志")
+            if diagnostic:
+                text += "\n诊断: " + diagnostic.splitlines()[0][:160]
             banner = tk.Label(
-                main,
-                text="⚠ 本机保护档案未加载:已进入保守模式,所有删除都会被拒绝,"
-                     "高级系统操作已禁用",
+                main, text=text, justify="left",
                 bg=WC.CARD, fg=WC.RED, font=tokens.FONT_SMALL, anchor="w",
                 padx=tokens.MD, pady=tokens.XS,
             )
-            banner.grid(row=3, column=0, sticky="ew", padx=tokens.XL,
-                        pady=(0, tokens.MD))
+            banner.grid(row=0, column=0, sticky="ew", padx=tokens.XL,
+                        pady=(tokens.SM, 0))
+            next_row = 1
+
+        # 页面容器吃掉剩余高度(无横幅时就是第 1 行);
+        # 有横幅时内容整体下移一行,权重跟着挪过去
+        main.rowconfigure(1, weight=1)
+        if next_row:
+            main.rowconfigure(1, weight=0)
+            main.rowconfigure(next_row + 1, weight=1)
+
+        self.header = Header(main, core, *PAGE_META["overview"])
+        self.header.grid(row=next_row, column=0, sticky="ew",
+                         padx=(tokens.XL, tokens.XL), pady=(tokens.LG, tokens.SM))
 
         self.content = tk.Frame(main, bg=WC.BG)
-        self.content.grid(row=1, column=0, sticky="nsew",
+        self.content.grid(row=next_row + 1, column=0, sticky="nsew",
                           padx=tokens.XL, pady=(0, tokens.MD))
         self.content.columnconfigure(0, weight=1)
         self.content.rowconfigure(0, weight=1)
 
         bottom = tk.Frame(main, bg=WC.BG)
-        bottom.grid(row=2, column=0, sticky="ew", padx=tokens.XL, pady=(0, tokens.MD))
+        bottom.grid(row=next_row + 2, column=0, sticky="ew", padx=tokens.XL,
+                    pady=(0, tokens.MD))
         bottom.columnconfigure(0, weight=1)
 
         self.log_drawer = LogDrawer(bottom, core, expanded=False)
