@@ -537,6 +537,18 @@ class HardBlockNormalizationTests(unittest.TestCase):
                 self.assertNotEqual("", cleaner.delete_block_reason(path),
                                     f"{path} 未被拒绝")
 
+    def test_drive_relative_paths_blocked(self):
+        """R1:`C:Windows\\...` 这类盘符相对写法必须拒绝(目标不可靠)。"""
+        for path in (r"C:Windows\System32\x.dll",
+                     r"\\?\C:Windows\System32\x.dll",
+                     r"\\.\C:Windows\System32\x.dll",
+                     "C:Windows/System32/x.dll"):
+            with self.subTest(path=path):
+                self.assertEqual("盘符相对路径", cleaner.delete_block_reason(path))
+        # 正常绝对路径不受影响
+        self.assertEqual("", cleaner.delete_block_reason(r"C:\Windows\Temp\a.tmp"))
+        self.assertEqual("", cleaner.delete_block_reason("/tmp/cache/a.bin"))
+
     def test_legit_targets_not_blocked(self):
         """E2:既有清理目标必须仍可清理(不能一刀切封死整子树)。"""
         for path in (
