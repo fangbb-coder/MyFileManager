@@ -314,12 +314,14 @@ Ran 46 tests ... OK
 $ python tests/test_all.py            === 69 passed, 3 failed ===
 $ python tests/test_functional.py     通过: 94    失败: 2
 $ python tests/test_machine_profile.py === 30 passed, 5 failed ===
-$ python tests/test_folder_compare.py 通过: 27    失败: 0
+$ python tests/test_folder_compare.py 通过: 26~27 失败: 0~1(不稳定,见下)
 $ python tests/test_dir_compare.py    通过: 46    失败: 0
 ```
 
 剩余失败项均为 Linux 沙箱限制：`ctypes.windll` 缺失（2 个 GUI 用例）、`get_disk_usage` 需要真实 C 盘（1 个）。
-`test_folder_compare` 的「识别内容不同」用例依赖文件时间戳，基线偶发 26/1，本批实测 27/0，未改动用例本身。
+
+**`test_folder_compare` 是已知不稳定用例**（「识别内容不同」依赖文件时间戳）：三次实测分别为 27/0、26/1、26/1，
+不得把 27/0 当作稳定结论；本批未改动用例本身，结论以「26~27 通过 / 0~1 失败」记录。
 
 ### 12.5 Windows 实测记录
 
@@ -342,7 +344,8 @@ $ python tests/test_dir_compare.py    通过: 46    失败: 0
 3. 真实多行/超长路径与管理员权限下的删除、`C:\Windows\Temp` 等实际清理目标在 Windows 上的可删性。
 4. PyInstaller 打包（`cleaner.spec` 未改动，`build.bat` 未执行）。
 5. Windows 上 `validate_rules(strict_env=True)` 的实际通过情况（Linux 上相关变量不存在，只验证了「未知变量必报错」与 fail-closed 兜底）。
-6. `test_folder_compare.py` 的「识别内容不同」依赖文件时间戳，基线偶发 26/1，本批实测 27/0（用例未改动）。
+6. `test_folder_compare.py` 的「识别内容不同」依赖文件时间戳，属**已知不稳定用例**（实测 27/0、26/1、26/1），
+   结论按「26~27 通过 / 0~1 失败」记录，不承诺稳定全绿。
 7. 8.3 短名（`PROGRA~1`）与目录联接/junction 的归一化：代码走 `GetLongPathNameW`，但 Linux 无法验证实际效果。
 
 
@@ -358,3 +361,19 @@ $ python tests/test_dir_compare.py    通过: 46    失败: 0
 | E6 | 文档红绿数字与实测不符、`expand_path` 注释过期 | 本节数字按实测重写；`cleaner.py` 中「%ROAMING% 别名」注释已改为当前变量规则 |
 
 附带修复：`sanitize_path_prefixes` 的 `..` 检测改为先统一斜杠再拆段（原先在 Linux 上会放行 `..\windows\system32`），`test_all` 因此由 68/4 变为 69/3。
+
+
+### 12.8 第三轮整改（batch1-recheck2）
+
+| 编号 | 问题 | 整改 |
+|---|---|---|
+| E1 | 设备前缀与分量尾随空格/点仍可绕过系统目录拒绝 | `_strip_device_prefix` 统一剥 `\\?\`、`\\.\`、`//?/`、`//./`（含 `\\?\UNC\` → `\\server\share`）；`_strip_component_pads` 逐段去掉尾随空格与点（`. `/`..` 段原样保留）；归一化后再做 `normpath`/`normcase`。新增 7 类变体回归用例 |
+| E4 | `strict_env` 只校验前缀与 allowlist，清理项漏检 | `strict_env` 追加遍历 `MACHINE_TARGETS` 的 `paths/roots/scan_roots`，未解析即报错并给出发起条目 id；新增用例 |
+| E5 | 保守模式提示不区分「缺失」与「校验失败」 | 新增 `_PROFILE_LOAD_STATE`（ok/missing/invalid）与 `profile_note()`：校验失败时显示诊断首行（含条目编号），缺失时才显示「未找到 machine_profile.py」；完整诊断仍写日志 |
+
+**说明（历史重建）**：第 1 批返工期间，沙箱环境曾把工作区整体快照成单个提交，导致我此前按 §8 建立的
+`50cd259 → 7eeed1c → … → ee25b16` 提交链被覆盖丢失（当前历史为 `be7ec2b` 快照 + 其后追加的整改提交）。
+后续提交只做增量追加，**不再重建历史**。
+
+**8.3 短名 / 设备前缀的验证边界**：`GetLongPathNameW` 与 `\\.\` 设备命名空间的实际解析只能在 Windows 上确认；
+Linux 侧只验证「字符串归一化后被判定为系统目录」这一可判定部分，列在 12.6 未验证项。
