@@ -44,20 +44,38 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 此时降级为保守模式(fail-closed),但**诊断信息必须保留**:
 # _PROFILE_IMPORT_ERROR 会同时进日志、CLI 输出与 UI 横幅,
 # 不允许静默吞成一句「保护档案未加载」。
+# 加载状态:ok / missing(文件不存在) / invalid(校验不通过)。
+# 两种失败原因在 UI/CLI 上必须区分:「没装档案」和「档案写错了」,
+# 后者要直接给出校验诊断首行(带条目编号),否则用户不知道该改哪里。
+_PROFILE_LOAD_STATE = "ok"
 _PROFILE_IMPORT_ERROR = ""
 try:
     import machine_profile as _mp
-    # Windows 上要求所有 %VAR% 都能解析(标准 §2.3.4 的最终口径);
-    # Linux CI 没有 %APPDATA%,只校验变量名与路径形态,
-    # 未解析的规则由运行期 fail-closed 尾巴匹配兜底。
-    _mp.validate_rules(strict_env=(sys.platform == "win32"))
+except ModuleNotFoundError:                          # pragma: no cover
+    _mp = None
+    _PROFILE_LOAD_STATE = "missing"
 except Exception as _exc:                            # pragma: no cover
     _mp = None
+    _PROFILE_LOAD_STATE = "invalid"
     _PROFILE_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
     logging.getLogger("cleaner").error(
-        "本机保护档案加载失败,进入保守模式: %s", _PROFILE_IMPORT_ERROR,
+        "本机保护档案导入失败,进入保守模式: %s", _PROFILE_IMPORT_ERROR,
         exc_info=True,
     )
+else:
+    try:
+        # Windows 上要求所有 %VAR% 都能解析(标准 §2.3.4 的最终口径);
+        # Linux CI 没有 %APPDATA%,只校验变量名与路径形态,
+        # 未解析的规则由运行期 fail-closed 尾巴匹配兜底。
+        _mp.validate_rules(strict_env=(sys.platform == "win32"))
+    except Exception as _exc:                        # pragma: no cover
+        _mp = None
+        _PROFILE_LOAD_STATE = "invalid"
+        _PROFILE_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+        # 完整诊断(含每个出错条目)进日志;UI 只显示首行
+        logging.getLogger("cleaner").error(
+            "本机保护档案校验失败,进入保守模式:\n%s", _PROFILE_IMPORT_ERROR,
+        )
 
 
 class _NullProfile:
@@ -134,8 +152,24 @@ def profile_conservative() -> bool:
 
 
 def profile_diagnostic() -> str:
-    """保护档案加载失败的诊断信息(含条目编号);空串表示档案正常。"""
+    """保护档案校验失败的完整诊断(含条目编号);空串表示正常或档案缺失。"""
     return _PROFILE_IMPORT_ERROR or ""
+
+
+def profile_missing() -> bool:
+    """保守模式是否由「machine_profile.py 不存在」引起(而非校验失败)。"""
+    return _PROFILE_LOAD_STATE == "missing"
+
+
+def profile_note() -> str:
+    """保守模式的一句话说明:区分「缺失」与「校验失败」。"""
+    if profile_conservative():
+        if _PROFILE_LOAD_STATE == "invalid":
+            first = (_PROFILE_IMPORT_ERROR or "未知校验错误").splitlines()[0]
+            return f"保护档案校验失败:{first}"
+        if _PROFILE_LOAD_STATE == "missing":
+            return "未找到 machine_profile.py,已进入保守模式(拒绝删除,禁用高级项)"
+    return getattr(_mp, "PROFILE_NOTE", "") or ""
 
 # ====================== 全局常量 ======================
 
@@ -2610,21 +2644,53 @@ def _long_path(path: str) -> str:
     return path
 
 
+# 设备/长路径前缀:Win32 打开文件时会忽略它们,判定前必须剥掉
+#    \\?\  长路径   \\.\  设备命名空间   //?/  //./  正斜杠写法   \\?\UNC\
+_DEVICE_PREFIXES = ("\\\\?\\", "\\\\.\\", "//?/", "//./")
+
+
+def _strip_device_prefix(path: str) -> str:
+    r"""剥掉 `\\?\`、`\\.\`、`//?/`、`//./` 以及 `\\?\UNC\` 前缀。"""
+    s = path
+    for prefix in _DEVICE_PREFIXES:
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    if s[:4].upper() in ("UNC\\", "UNC/"):
+        s = "\\\\" + s[4:]      # UNC 设备写法还原成 \\server\share
+    return s
+
+
+def _strip_component_pads(path: str) -> str:
+    r"""去掉每一段末尾的空格与点。
+
+    Win32 解析路径时会丢弃分量尾部的空格/点,所以
+    `C:\Windows\System32 \x.dll` 与 `C:\Windows\System32.\x.dll`
+    实际都落在 System32 里 —— 不先归一化就能绕过系统目录拒绝。
+    `.` / `..` 段本身由点组成,必须原样保留给 normpath 处理。
+    """
+    return "/".join(
+        seg if seg in ("", ".", "..") else seg.rstrip(" .")
+        for seg in path.split("/")
+    )
+
+
 def _norm_key(path: str) -> str:
     r"""删除入口的路径规范化(标准 §1.3 步骤 1)。
 
-    顺序:剥 `\?\` 长路径前缀 → normpath(吃掉 `.` / `..` / 混用斜杠)
-    → normcase(Windows 统一大小写)。只做字符串层面的斜杠替换是**不够**的:
-    `C:/Windows/../Windows/System32/x.dll` 在 Win32 层会解析成真实 System32,
+    顺序:剥设备/长路径前缀 → 统一斜杠 → 逐段去尾随空格与点
+    → normpath(吃掉 `.` / `..` / 混用斜杠)→ normcase(统一大小写)。
+    只做字符串层面的斜杠替换是**不够**的:
+    `C:/Windows/../Windows/System32/x.dll`、`\\?\C:\Windows\System32\x.dll`、
+    `C:\Windows\System32 \x.dll` 在 Win32 层都会落到真实 System32,
     不做归一化就能绕过系统目录拒绝。
     """
-    s = str(path or "").strip()
-    if s.startswith("\\\\?\\"):
-        s = s[4:]
-    if re.match(r"^[A-Za-z]:", s) or s.startswith("\\\\") or s.startswith("//"):
-        s = ntpath.normcase(ntpath.normpath(_long_path(s)))
+    s = _strip_device_prefix(str(path or "").strip())
+    slashed = _strip_component_pads(_long_path(s).replace("\\", "/"))
+    if re.match(r"^[A-Za-z]:", slashed) or slashed.startswith("//"):
+        s = ntpath.normcase(ntpath.normpath(slashed))
     else:
-        s = os.path.normcase(os.path.normpath(_long_path(s)))
+        s = os.path.normcase(os.path.normpath(slashed))
     is_unc = s.replace("\\", "/").startswith("//")
     s = re.sub(r"/+", "/", s.replace("\\", "/"))
     if is_unc and not s.startswith("//"):
@@ -6706,7 +6772,7 @@ def _print_profile(as_json: bool = False) -> None:
     print(f"  本机优化清理项: {len(MACHINE_TARGET_IDS)} 个")
     print(f"\n  说明: {_mp.PROFILE_NOTE}")
     if profile_conservative():
-        print("  ⚠ 保守模式:保护档案未加载,拒绝一切删除,高级项已禁用")
+        print(f"  ⚠ 保守模式:{profile_note()}")
         diag = profile_diagnostic()
         if diag:
             print("  诊断:")
@@ -6959,7 +7025,7 @@ def main():
     # 用户级缓存清理不需要提权(2026-10-22 的 52 GB 用户级清理就是这么跑的),
     # 只有 advanced 档(WinSxS / 组件存储)才需要提权。
     if profile_conservative():
-        msg = _mp.PROFILE_NOTE
+        msg = profile_note()
         diag = profile_diagnostic()
         _logger.warning("保护档案未加载:%s 诊断:%s", msg, diag or "无")
         print("=" * 60)
