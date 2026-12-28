@@ -28,6 +28,7 @@ import json
 import time
 import re
 import gc
+import ntpath
 import hashlib
 import queue
 import base64
@@ -38,12 +39,25 @@ from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ====================== 本机档案(可选依赖) ======================
-# machine_profile.py 与 cleaner.py 同目录。缺失时降级为「无本机规则」,
-# 工具仍能以通用模式运行(不因档案丢失而无法启动)。
+# machine_profile.py 与 cleaner.py 同目录。加载时执行规则硬校验:
+# 未知变量 / 非法路径 / keep_pattern 编译失败 → ValueError。
+# 此时降级为保守模式(fail-closed),但**诊断信息必须保留**:
+# _PROFILE_IMPORT_ERROR 会同时进日志、CLI 输出与 UI 横幅,
+# 不允许静默吞成一句「保护档案未加载」。
+_PROFILE_IMPORT_ERROR = ""
 try:
     import machine_profile as _mp
-except Exception:                                    # pragma: no cover
+    # Windows 上要求所有 %VAR% 都能解析(标准 §2.3.4 的最终口径);
+    # Linux CI 没有 %APPDATA%,只校验变量名与路径形态,
+    # 未解析的规则由运行期 fail-closed 尾巴匹配兜底。
+    _mp.validate_rules(strict_env=(sys.platform == "win32"))
+except Exception as _exc:                            # pragma: no cover
     _mp = None
+    _PROFILE_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+    logging.getLogger("cleaner").error(
+        "本机保护档案加载失败,进入保守模式: %s", _PROFILE_IMPORT_ERROR,
+        exc_info=True,
+    )
 
 
 class _NullProfile:
@@ -117,6 +131,11 @@ if _mp is None:
 def profile_conservative() -> bool:
     """当前是否处于「保护档案未加载」的保守模式。"""
     return bool(getattr(_mp, "CONSERVATIVE_MODE", False))
+
+
+def profile_diagnostic() -> str:
+    """保护档案加载失败的诊断信息(含条目编号);空串表示档案正常。"""
+    return _PROFILE_IMPORT_ERROR or ""
 
 # ====================== 全局常量 ======================
 
@@ -1395,8 +1414,9 @@ def sanitize_path_prefixes(prefixes) -> list:
         if len(s) < 3:
             _logger.warning("跳过过短 path_prefix(<3): %r", raw)
             continue
-        # 路径遍历
-        if ".." in Path(s).parts:
+        # 路径遍历:反斜杠写法在 POSIX 上不是分隔符,必须先统一再拆段
+        # (否则 "..\\windows\\system32" 会被当成普通相对路径放行)
+        if ".." in s.replace("\\", "/").split("/"):
             _logger.warning("跳过含 .. 的 path_prefix: %r", raw)
             continue
         # UNC
@@ -1657,8 +1677,8 @@ def remap_drive_path(path: str, drive: str) -> str:
 def expand_path(p: str, drive: str = None) -> Path:
     """展开环境变量与用户目录。drive 非空时先把系统盘路径重映射到该盘。
 
-    变量展开统一走 machine_profile.expand —— 它支持 %ROAMING% 这类历史别名,
-    否则本机档案里 6 个清理项(以 %ROAMING% 开头的路径)永远命中不到真实目录。
+    变量展开统一走 machine_profile.expand —— 只认 Windows 标准变量
+    (%APPDATA% / %LOCALAPPDATA% / %USERPROFILE% 等),未知变量在档案加载阶段就报错。
     """
     raw = remap_drive_path(p, drive) if drive else p
     return Path(_mp.expand(raw))
@@ -2422,6 +2442,17 @@ _SYSTEM_DIR_NAMES = ("windows", "windows/system32", "windows/syswow64",
 _SYSTEM_SUBTREE_NAMES = ("windows/system32", "windows/syswow64",
                          "program files", "program files (x86)", "programdata")
 
+# 系统目录内**允许清理**的既有目标(精确放行,防止整子树封死导致功能回归)
+_SYSTEM_CLEANUP_ALLOW = (
+    r"%SystemDrive%\Windows\System32\DriverStore\Temp",        # dx_shader (SAFE)
+    r"%SystemDrive%\Windows\System32\bitslogfile.txt",           # bitlog
+    r"%SystemDrive%\Windows\System32\LogFiles\WMI\RtBackup",
+    r"%PROGRAMDATA%\Microsoft\Windows\WER",                      # wer_reports (SAFE)
+    r"%PROGRAMDATA%\Microsoft\Windows Defender\Scans\History",   # defender_history
+    r"%PROGRAMDATA%\Microsoft\Windows Defender\LocalCopy",        # defender_localcopy
+    r"%PROGRAMDATA%\Microsoft\Windows Defender\Quarantine",       # defender_quarantine
+)
+
 
 @dataclass
 class DeleteResult:
@@ -2548,17 +2579,58 @@ def _entry_whitelist(extra: dict = None) -> dict:
     return merged
 
 
-def _norm_key(path: str) -> str:
-    """删除入口的路径规范化(小写 + 正斜杠 + 去掉多余分隔符)。
+# 变量在非 Windows(CI)上解析不出来时的兜底取值,只为让规则可被静态校验;
+# Windows 上走真实环境变量,结果一致。
+_FALLBACK_VARS = {
+    "SYSTEMDRIVE": "C:",
+    "PROGRAMDATA": r"C:\ProgramData",
+    "PROGRAMFILES": r"C:\Program Files",
+    "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
+    "APPDATA": r"C:\Users\Default\AppData\Roaming",
+    "LOCALAPPDATA": r"C:\Users\Default\AppData\Local",
+    "USERPROFILE": r"C:\Users\Default",
+}
 
-    UNC 前缀(`\\\\server\\share`)要原样保留前两个斜杠,否则
-    「网络共享根」会被误判成普通绝对路径。
+
+def _long_path(path: str) -> str:
+    """Windows 上把 8.3 短名(PROGRA~1)解析成长名;失败原样返回。
+
+    只在路径里出现 `~` 时才调用,避免给普通路径增加 syscall 开销。
     """
-    s = str(path or "").replace("\\", "/")
-    is_unc = s.startswith("//")
-    s = re.sub(r"/+", "/", s).rstrip("/")
+    if sys.platform != "win32" or "~" not in path:
+        return path
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetLongPathNameW(path, buf, 32768)
+        if n and 0 < n <= 32768:
+            return buf.value
+    except Exception:
+        pass
+    return path
+
+
+def _norm_key(path: str) -> str:
+    r"""删除入口的路径规范化(标准 §1.3 步骤 1)。
+
+    顺序:剥 `\?\` 长路径前缀 → normpath(吃掉 `.` / `..` / 混用斜杠)
+    → normcase(Windows 统一大小写)。只做字符串层面的斜杠替换是**不够**的:
+    `C:/Windows/../Windows/System32/x.dll` 在 Win32 层会解析成真实 System32,
+    不做归一化就能绕过系统目录拒绝。
+    """
+    s = str(path or "").strip()
+    if s.startswith("\\\\?\\"):
+        s = s[4:]
+    if re.match(r"^[A-Za-z]:", s) or s.startswith("\\\\") or s.startswith("//"):
+        s = ntpath.normcase(ntpath.normpath(_long_path(s)))
+    else:
+        s = os.path.normcase(os.path.normpath(_long_path(s)))
+    is_unc = s.replace("\\", "/").startswith("//")
+    s = re.sub(r"/+", "/", s.replace("\\", "/"))
     if is_unc and not s.startswith("//"):
         s = "/" + s
+    if len(s) > 1:
+        s = s.rstrip("/")
     return s.lower()
 
 
@@ -2577,6 +2649,38 @@ def _system_dir_keys() -> tuple:
     return tuple(sorted(keys))
 
 
+def _expand_with_fallback(raw: str) -> str:
+    """展开 %VAR%:优先真实环境变量,缺失时用 Windows 默认位置兜底。"""
+    def _sub(match):
+        name = match.group(1).upper()
+        return os.environ.get(name) or _FALLBACK_VARS.get(name, match.group(0))
+    return os.path.normpath(re.sub(r"%([^%]+)%", _sub, str(raw or "")))
+
+
+def _system_cleanup_allow_keys() -> tuple:
+    r"""系统目录下**合法**的清理目标(既有清理项),不进硬拒绝。
+
+    标准 §1.3 只要求拒绝 `C:\Windows`、`System32`、`Program Files`;
+    把整棵 System32 / ProgramData 封死会让 dx_shader(SAFE)、wer_reports(SAFE)、
+    defender_*、bitlog 这些本来就该清理的目标永久 0 删除 —— 这是功能回归。
+    这里显式列出精确目标,其余 System32 / ProgramData 子树仍然拒绝。
+    """
+    keys = []
+    for raw in _SYSTEM_CLEANUP_ALLOW:
+        expanded = _norm_key(_expand_with_fallback(raw))
+        if "%" not in expanded:
+            keys.append(expanded)
+    return tuple(keys)
+
+
+def _is_system_cleanup_target(key: str) -> bool:
+    """key 是否就是某个合法清理目标(含其子项)。"""
+    for allow in _system_cleanup_allow_keys():
+        if key == allow or key.startswith(allow + "/"):
+            return True
+    return False
+
+
 def _hard_block_reason(path: str) -> str:
     """空路径 / 盘符根 / 网络共享根 / 系统关键目录 → 拒绝(标准 §1.3 步骤 2)。"""
     key = _norm_key(path)
@@ -2589,6 +2693,8 @@ def _hard_block_reason(path: str) -> str:
     keys = _system_dir_keys()
     if key in keys:
         return "系统关键目录"
+    if _is_system_cleanup_target(key):
+        return ""
     for dir_key in keys:
         name = dir_key.split(":/", 1)[-1]
         if name in _SYSTEM_SUBTREE_NAMES and key.startswith(dir_key + "/"):
@@ -6601,6 +6707,11 @@ def _print_profile(as_json: bool = False) -> None:
     print(f"\n  说明: {_mp.PROFILE_NOTE}")
     if profile_conservative():
         print("  ⚠ 保守模式:保护档案未加载,拒绝一切删除,高级项已禁用")
+        diag = profile_diagnostic()
+        if diag:
+            print("  诊断:")
+            for line in diag.splitlines()[:8]:
+                print(f"    {line}")
     # 打印**展开后**的路径(规则里写的是 %APPDATA% 这类变量,不是给用户看的最终路径)
     print(f"\n  保护路径前缀 ({len(_mp.protect_prefixes())} 条,一律不动):")
     for p in _mp.protect_prefixes()[:20]:
@@ -6849,11 +6960,16 @@ def main():
     # 只有 advanced 档(WinSxS / 组件存储)才需要提权。
     if profile_conservative():
         msg = _mp.PROFILE_NOTE
-        _logger.warning("保护档案未加载:%s", msg)
+        diag = profile_diagnostic()
+        _logger.warning("保护档案未加载:%s 诊断:%s", msg, diag or "无")
         print("=" * 60)
         print("  ⚠ 本机保护档案未加载,已进入保守模式")
         print("    所有删除都会被拒绝,高级系统操作已禁用")
         print(f"    {msg}")
+        if diag:
+            # 校验报错里带条目编号,必须让用户/日志看得到
+            for line in diag.splitlines()[:8]:
+                print(f"    诊断: {line}")
         print("=" * 60)
 
     _HEADLESS_FLAGS = ("--profile", "--scan", "--clean", "--headless")
