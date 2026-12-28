@@ -4,6 +4,7 @@
 """
 
 import json
+import logging
 import os
 import tkinter as tk
 from pathlib import Path
@@ -97,12 +98,18 @@ class MainWindow:
         if getattr(core, "profile_conservative", lambda: False)():
             # 保护档案缺失时必须置顶常驻:不提示就等于让用户以为还能正常清理。
             # 诊断信息(含校验报错的条目编号)一并显示,不能只剩「未加载」一句。
+            # 「档案缺失」和「档案校验失败」要区分:后者直接给诊断首行,
+            # 完整诊断(每个出错条目)写日志,用户据此去改 machine_profile.py。
+            note = "本机保护档案未加载"
             diagnostic = ""
             try:
+                note = str(core.profile_note() or note).strip()
                 diagnostic = str(core.profile_diagnostic() or "").strip()
             except Exception:
-                diagnostic = ""
-            text = ("⚠ 本机保护档案未加载:已进入保守模式,所有删除都会被拒绝,"
+                pass
+            if diagnostic:
+                logging.getLogger("cleaner").error("保护档案校验诊断:\n%s", diagnostic)
+            text = (f"⚠ {note}:已进入保守模式,所有删除都会被拒绝,"
                     "高级系统操作已禁用。详见日志")
             if diagnostic:
                 text += "\n诊断: " + diagnostic.splitlines()[0][:160]
