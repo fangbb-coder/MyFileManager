@@ -309,7 +309,7 @@ Ran 5 tests ... OK
 
 ```
 $ python -m unittest discover -s tests -t .       # 含 static 门禁
-Ran 46 tests ... OK
+Ran 49 tests ... OK
 
 $ python tests/test_all.py            === 69 passed, 3 failed ===
 $ python tests/test_functional.py     通过: 94    失败: 2
@@ -347,6 +347,9 @@ $ python tests/test_dir_compare.py    通过: 46    失败: 0
 6. `test_folder_compare.py` 的「识别内容不同」依赖文件时间戳，属**已知不稳定用例**（实测 27/0、26/1、26/1），
    结论按「26~27 通过 / 0~1 失败」记录，不承诺稳定全绿。
 7. 8.3 短名（`PROGRA~1`）与目录联接/junction 的归一化：代码走 `GetLongPathNameW`，但 Linux 无法验证实际效果。
+8. **已知限制（R2，待办）**：卷 GUID 路径（`\\?\Volume{…}\…`）与 `\\?\GLOBALROOT\…` 目前既不会被硬拒绝、
+   也不会归一化成盘符路径 —— 归一化后是 `volume{…}` / `globalroot` 形态，匹配不到系统目录键。
+   本批不修，后续批次按「解析卷 GUID → 盘符」或「直接拒绝该前缀」处理，并补用例。
 
 
 ### 12.7 复检（batch1-recheck）整改记录
@@ -377,3 +380,11 @@ $ python tests/test_dir_compare.py    通过: 46    失败: 0
 
 **8.3 短名 / 设备前缀的验证边界**：`GetLongPathNameW` 与 `\\.\` 设备命名空间的实际解析只能在 Windows 上确认；
 Linux 侧只验证「字符串归一化后被判定为系统目录」这一可判定部分，列在 12.6 未验证项。
+
+
+### 12.9 第四轮补充（batch1-recheck3）
+
+| 编号 | 问题 | 整改 |
+|---|---|---|
+| R1 | 盘符相对路径 `C:Windows\System32\x.dll`、`\\.\C:Windows\...` 未被拒 | `_hard_block_reason` 增加 `^[a-z]:(?![\\/])` 判定,返回 `盘符相对路径`(计入受保护跳过);补 4 类变体用例,正常绝对路径与 POSIX 路径不受影响 |
+| R2 | `\\?\Volume{…}`、`\\?\GLOBALROOT` 可绕过 | **已知限制,本批不修**,已记入 12.6 待办 |
