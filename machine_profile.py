@@ -32,6 +32,7 @@ import logging
 import os
 import platform
 import re
+import sys
 from pathlib import Path
 
 # ====================== 档案元信息 ======================
@@ -676,6 +677,9 @@ def _check_rule(label: str, raw) -> list:
     return problems
 
 
+MACHINE_TARGET_FIELDS = ("paths", "roots", "scan_roots")
+
+
 def validate_rules(*, strict_env: bool = False) -> None:
     """启动硬校验:规则写错就直接 raise ValueError,不允许带病启动。
 
@@ -686,12 +690,13 @@ def validate_rules(*, strict_env: bool = False) -> None:
     problems = []
     for idx, raw in enumerate(PROTECT_PREFIXES):
         problems.extend(_check_rule(f"PROTECT_PREFIXES[{idx}]", raw))
+    # 只校验档案里真实在用的路径字段(paths / roots / scan_roots);
+    # 早期误写成 supports —— 该键在档案里根本不存在,等于漏校验。
     for spec in MACHINE_TARGETS:
         tid = spec.get("id", "?")
-        for raw in spec.get("paths") or []:
-            problems.extend(_check_rule(f"MACHINE_TARGETS[{tid}].paths", raw))
-        for raw in spec.get("supports") or []:
-            problems.extend(_check_rule(f"MACHINE_TARGETS[{tid}].supports", raw))
+        for field in MACHINE_TARGET_FIELDS:
+            for raw in spec.get(field) or []:
+                problems.extend(_check_rule(f"MACHINE_TARGETS[{tid}].{field}", raw))
         pattern = spec.get("keep_pattern")
         if pattern:
             try:
@@ -741,6 +746,8 @@ def machine_target_specs() -> list:
     return specs
 
 
-# 模块加载即校验:规则里出现未知变量/非法路径 → 直接 ImportError(ValueError),
+# 模块加载即校验:规则里出现未知变量/非法路径 → 直接 ValueError,
 # 绝不允许「保护名单静默失效」的档案进入运行状态。
-validate_rules()
+# Windows 上同时启用 strict_env(变量必须能解析,标准 §2.3.4 最终口径);
+# Linux CI 没有 %APPDATA%,只校验变量名与路径形态。
+validate_rules(strict_env=(sys.platform == "win32"))
