@@ -2460,7 +2460,7 @@ class DeletePolicy(str, Enum):
 # 命中保护名单的拒绝原因:调用方据此归类为「跳过(受保护)」而不是「失败」
 _PROTECT_SKIP_REASONS = frozenset({
     "系统保护文件名", "本机保护前缀", "白名单", "保护判定失败(保守)",
-    "盘符根目录", "网络共享根目录", "系统关键目录",
+    "盘符根目录", "盘符相对路径", "网络共享根目录", "系统关键目录",
 })
 
 # 会话内删除策略:每次启动都从回收站开始,永久删除不跨会话记忆
@@ -2754,6 +2754,11 @@ def _hard_block_reason(path: str) -> str:
         return "空路径"
     if re.fullmatch(r"[a-z]:", key):
         return "盘符根目录"
+    if re.match(r"^[a-z]:(?![\\/])", key):
+        # 盘符相对路径:`C:Windows\System32\x.dll` 不写反斜杠时
+        # Win32 会按「C 盘当前目录」解析,归一化后仍不是绝对路径,
+        # 无法可靠还原目标 —— 直接拒绝(标准允许「拒绝或解析后判定」)。
+        return "盘符相对路径"
     if re.fullmatch(r"//[^/]+/[^/]+", key):
         return "网络共享根目录"
     keys = _system_dir_keys()
