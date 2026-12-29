@@ -95,6 +95,10 @@ def test_compare_only():
         import os as _os
         st = (a / "same.txt").stat()
         _os.utime(b / "same.txt", (st.st_atime, st.st_mtime))
+        # diff.txt 大小相同、只有内容不同：默认模式靠 mtime 才能判「不同」,
+        # 这里显式拉开 5 秒,避免同一时钟节拍写入导致判定随文件系统抖动。
+        st_diff = (a / "diff.txt").stat()
+        _os.utime(b / "diff.txt", (st_diff.st_atime, st_diff.st_mtime + 5))
 
         before = sorted(p.name for p in b.iterdir())
         engine = SyncEngine()
