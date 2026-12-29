@@ -330,6 +330,7 @@ class CliFlagTests(unittest.TestCase):
     def test_dry_run_json_lists_would_delete_without_deleting(self):
         victim = self.tmp / "keep.bin"
         victim.write_bytes(b"x" * 1024)
+        mtime_before = victim.stat().st_mtime_ns
         buf, redirect = _capture()
         with mock.patch.object(cleaner, "Cleaner",
                                side_effect=AssertionError("dry-run 不应执行删除")), \
@@ -345,6 +346,8 @@ class CliFlagTests(unittest.TestCase):
         self.assertEqual("delete", entry["action"])
         self.assertIn(str(self.tmp), entry["paths"][0])
         self.assertTrue(victim.exists(), "dry-run 不得删除任何文件")
+        self.assertEqual(mtime_before, victim.stat().st_mtime_ns,
+                         "dry-run 不得改动文件 mtime")
 
     def test_whitelist_is_honoured_by_cli(self):
         keep = self.tmp / "keep.env"
