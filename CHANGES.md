@@ -440,3 +440,17 @@ python -c "import cleaner; print(len(cleaner.CLEAN_TARGETS))"   # 106(无 tkinte
 3. 管理员 + 高级项 + 关闭系统保护 → 还原点失败中止的界面提示；
 4. `--policy purge` 在 Windows 上的永久删除与回读确认；
 5. PyInstaller 打包产物（`cleaner.spec`）8 页冒烟与 `--scan/--clean`。
+
+### 13.4 GUI / CLI 一致性对照表（批次 2 出口标准）
+
+| 维度 | GUI 路径 | CLI 路径 | 是否同源 |
+|---|---|---|---|
+| 白名单 | `prepare_clean_session()` 读一次 → `session.whitelist` → `Cleaner(whitelist=...)` | 同一条装配链 | ✅ 同一个函数、同一个 dict |
+| 高级项 | `confirm_advanced` 回调（`_confirm_advanced_targets`：汇总后逐项强确认 + 还原点承诺） | `--allow-advanced`（`--yes` 不隐含） | ✅ 同一个门禁分支，拒绝文案区分 GUI/CLI |
+| 还原点 | 有高级项即 `create_restore_point()`；管理员失败 → 中止；非管理员告警后继续文件类高级项 | 完全同左（`_run_headless_inner` 不重复实现） | ✅ 同一段代码 |
+| 删除策略 | 设置页 `get_delete_mode()` → `session.policy` | `--policy recycle|purge` → `session.policy` | ✅ 同一个 `_resolve_policy` |
+
+其它出口项：
+- 同步三条防护（源缺失 / 扫描不完整 / 停止请求）= `tests/engine/test_sync_guard.py` 5 条用例全绿；
+- 无 tkinter：`python -c "import cleaner; print(len(cleaner.CLEAN_TARGETS))"` → 106，`python cleaner.py --scan --json` 可跑（`tests/static/test_engine_import.py` 门禁）；
+- `copy_file` 原子替换未再改动：`atomic_copy` 的临时文件建在**目标同目录**（不会跨卷），`os.replace` 失败时清理临时文件并返回 False、旧目标原样保留。**不采用**计划里「回退为直接覆盖复制」的兜底——直接覆盖会截断旧文件，等于把批次 1 修掉的数据丢失问题重新引入；覆盖失败交由同步流程记为错误并在界面提示。
