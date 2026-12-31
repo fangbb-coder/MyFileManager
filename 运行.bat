@@ -1,6 +1,9 @@
 @echo off
-chcp 65001 >nul
-title 文件管理大师 V1.0
+REM ASCII only - cmd parses .bat in the system ANSI codepage.
+setlocal
 cd /d "%~dp0"
+title File Manager V1.0 (dev run)
+set "PYTHONUTF8=1"
 python cleaner.py %*
 pause
+endlocal
