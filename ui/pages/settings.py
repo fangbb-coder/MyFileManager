@@ -1,12 +1,26 @@
-"""设置页：主题、权限、保护规则与配置位置。"""
+"""设置页：主题、权限、保护规则、删除方式与配置位置。"""
 
+import json
 import os
 import tkinter as tk
 from pathlib import Path
 
+from ui.components import policy_text
 from ui.components.buttons import make_button
 from ui.components.cards import Card, HintLabel, SectionTitle
+from ui.pages._common import (
+    describe_delete_policy,
+    policy_choice_available,
+    resolve_delete_policy,
+    set_engine_policy,
+)
 from ui.theme import tokens
+
+# 「删除方式」下拉的选项：策略值 → 界面文字（文案取自 policy_text，不自己拼）。
+POLICY_CHOICES = (
+    (policy_text.RECYCLE, policy_text.describe_delete_policy(policy_text.RECYCLE, short=True)),
+    (policy_text.PERMANENT, policy_text.describe_delete_policy(policy_text.PERMANENT, short=True)),
+)
 
 
 class SettingsPage(tk.Frame):
@@ -15,6 +29,7 @@ class SettingsPage(tk.Frame):
         super().__init__(parent, bg=WC.BG)
         self.core = core
         self.on_theme_change = on_theme_change
+        self.policy_hint = None
 
         # 顶部两列：左列外观 + 运行状态，右列安全与保护；底部通栏放配置与日志。
         top = tk.Frame(self, bg=WC.BG)
@@ -77,7 +92,26 @@ class SettingsPage(tk.Frame):
         self._info_row(safe_card.body, "保护路径", f"{prefix_count} 条前缀", WC.TEXT)
         self._info_row(safe_card.body, "精确豁免", f"{allow_count} 条", WC.TEXT)
         self._info_row(safe_card.body, "本机优化项", f"{machine_count} 个", WC.TEXT)
-        self._info_row(safe_card.body, "删除方式", "优先移入回收站（可恢复）", WC.TEXT)
+
+        # P0-1 / P1-1：删除方式不再是写死的「优先移入回收站（可恢复）」，
+        # 而是从引擎策略派生；引擎提供运行时可切换的策略时给出可选开关。
+        if policy_choice_available(core):
+            self._build_policy_choice(safe_card.body)
+            self.policy_hint.config(text=describe_delete_policy(core))
+        else:
+            # TODO(cleaner 侧): 引擎提供 DELETE_POLICY / set_delete_policy() 后，
+            # 本页会自动出现可选开关，无需改这里。
+            self.delete_mode_row = self._info_row(
+                safe_card.body, "删除方式", describe_delete_policy(core, short=True), WC.TEXT)
+            self.policy_hint = HintLabel(
+                safe_card.body, self.core, describe_delete_policy(core), bg=WC.CARD,
+            )
+            self.policy_hint.pack(fill=tk.X, pady=(tokens.XS, 0))
+            self.policy_hint.config(
+                text=f"说明：当前删除方式为「{describe_delete_policy(core, short=True)}」，"
+                     "暂不支持在界面切换；引擎提供删除策略开关"
+                     "（DELETE_POLICY / set_delete_policy）后，"
+                     "这里会自动出现「回收站 / 永久删除」选项。")
 
         # ---- 配置与日志 ----
         SectionTitle(self, core, "配置与日志").pack(fill=tk.X, pady=(tokens.LG, 0))
@@ -116,8 +150,88 @@ class SettingsPage(tk.Frame):
         row.pack(fill=tk.X, pady=2)
         tk.Label(row, text=label, font=tokens.FONT_BODY, width=10,
                  bg=WC.CARD, fg=WC.TEXT2, anchor="w").pack(side=tk.LEFT)
-        tk.Label(row, text=value, font=tokens.FONT_SMALL,
-                 bg=WC.CARD, fg=color, anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
+        value_lbl = tk.Label(row, text=value, font=tokens.FONT_SMALL,
+                             bg=WC.CARD, fg=color, anchor="w")
+        value_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        return row, value_lbl
+
+    # ---- 删除方式（P0-1 文案派生 / P1-1 选项） ----
+
+    def _build_policy_choice(self, parent):
+        """引擎已提供策略开关时的可选控件：下拉框 + 即刻生效。"""
+        WC = self.core.WC
+        row = tk.Frame(parent, bg=WC.CARD)
+        row.pack(fill=tk.X, pady=2)
+        tk.Label(row, text="删除方式", font=tokens.FONT_BODY, width=10,
+                 bg=WC.CARD, fg=WC.TEXT2, anchor="w").pack(side=tk.LEFT)
+
+        self.policy_var = tk.StringVar(value=_policy_label(self.core))
+        menu = tk.OptionMenu(row, self.policy_var,
+                             *[label for _key, label in POLICY_CHOICES],
+                             command=self._on_policy_change)
+        menu.config(font=tokens.FONT_SMALL, bg=WC.CARD, fg=WC.TEXT,
+                    activebackground=WC.GREEN_LIGHT, relief="flat", bd=0,
+                    highlightthickness=0)
+        menu.pack(side=tk.LEFT)
+        self.policy_menu = menu
+
+        self.delete_mode_row = (row, None)
+        self.policy_hint = HintLabel(
+            parent, self.core, policy_text.SIDE_EFFECT_NOTICE, bg=WC.CARD,
+        )
+        self.policy_hint.pack(fill=tk.X, pady=(tokens.XS, 0))
+
+    def _on_policy_change(self, label):
+        key = _label_to_policy(label)
+        if key is None:
+            return
+        # 优先写进引擎；引擎还没提供开关时，至少把选择记进界面配置，
+        # 下次打开设置页仍显示用户的选择（并在下方如实标注「未生效」）。
+        applied = set_engine_policy(self.core, key)
+        if not applied:
+            self._save_delete_mode(key)
+        if self.policy_hint is not None:
+            notice = policy_text.describe_delete_policy(key)
+            if not applied:
+                notice += "（引擎尚未提供删除策略开关，该选择暂未生效）"
+            self.policy_hint.config(text=notice)
+
+    def _sync_policy_label(self):
+        """策略被别处改过时同步下拉框。"""
+        if not hasattr(self, "policy_var"):
+            return
+        try:
+            self.policy_var.set(_label_from_policy(resolve_delete_policy(self.core)))
+        except Exception:
+            pass
+
+    def _save_delete_mode(self, policy=None):
+        """把删除方式落到界面配置文件（引擎暂不支持运行时开关时的兜底）。"""
+        key = policy or resolve_delete_policy(self.core)
+        if not key:
+            return False
+        try:
+            path = _config_path()
+            data = {}
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8")) or {}
+            data["delete_policy"] = key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            return True
+        except Exception:
+            return False
+
+    def _load_delete_mode(self):
+        """读取上次保存的删除方式（作为界面记忆；引擎开关优先）。"""
+        if not hasattr(self, "policy_var"):
+            return
+        try:
+            data = json.loads(_config_path().read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if data.get("delete_policy") in [key for key, _label in POLICY_CHOICES]:
+            self.policy_var.set(_label_from_policy(data["delete_policy"]))
 
     def _sync_theme_label(self):
         is_light = self.core.CURRENT_THEME is self.core._LightTheme
@@ -126,6 +240,7 @@ class SettingsPage(tk.Frame):
     def _switch_theme(self):
         self.on_theme_change()
         self._sync_theme_label()
+        self._sync_policy_label()
 
     def _open_url(self, url):
         import webbrowser
@@ -137,3 +252,29 @@ class SettingsPage(tk.Frame):
             os.startfile(str(path))
         except Exception:
             pass
+
+
+# ---------------- 删除方式：界面文字 ↔ 策略值 ----------------
+# 与 cleaner 写入的 config.json 共用同一份 APPDATA\GreenCleaner\config.json。
+
+def _config_path():
+    return Path(os.environ.get("APPDATA", str(Path.home()))) / "GreenCleaner" / "config.json"
+
+
+def _label_from_policy(key):
+    for value, label in POLICY_CHOICES:
+        if value == key:
+            return label
+    return POLICY_CHOICES[0][1]
+
+
+def _label_to_policy(label):
+    for value, text in POLICY_CHOICES:
+        if text == label:
+            return value
+    return None
+
+
+def _policy_label(core, explicit=None):
+    """当前策略在界面上的文字（与下拉选项同一套文案）。"""
+    return _label_from_policy(resolve_delete_policy(core, explicit=explicit))

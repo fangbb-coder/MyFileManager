@@ -9,6 +9,7 @@ import os
 import shutil
 import hashlib
 import logging
+import tempfile
 from datetime import datetime
 from typing import Optional, List
 
@@ -95,6 +96,11 @@ def copy_file(source_path: str, dest_path: str, overwrite: bool = True) -> bool:
     """
     复制文件，支持覆盖选项
 
+    覆盖时走「同目录临时文件 + os.replace」的原子替换。
+    旧版先 os.remove(dest) 再复制，复制一旦失败（磁盘满、被占用、网络中断）
+    原目标文件就永久丢了，而它可能是唯一还能读的副本。
+    os.replace 在 Windows 上是原子操作，失败时目标文件原样保留。
+
     Args:
         source_path: 源文件路径
         dest_path: 目标文件路径
@@ -103,14 +109,15 @@ def copy_file(source_path: str, dest_path: str, overwrite: bool = True) -> bool:
     Returns:
         bool: 复制是否成功
     """
+    tmp_path = ""
     try:
         # 检查源文件是否存在
         if not os.path.exists(source_path):
             logging.error(f"源文件不存在: {source_path}")
             return False
 
-        # 检查路径长度（Windows 限制 260 字符）
-        if len(dest_path) > 250:
+        # 检查路径长度（Windows 限制 260 字符；临时名会再长一点，留出余量）
+        if len(dest_path) > 240:
             logging.error(f"目标路径过长 ({len(dest_path)} 字符): {dest_path[:100]}...")
             return False
 
@@ -127,32 +134,42 @@ def copy_file(source_path: str, dest_path: str, overwrite: bool = True) -> bool:
         if os.path.exists(dest_path) and not overwrite:
             logging.warning(f"目标文件已存在，不覆盖: {dest_path}")
             return False
-        
-        # 如果目标文件存在且需要覆盖，先删除
-        if os.path.exists(dest_path) and overwrite:
-            try:
-                os.remove(dest_path)
-            except Exception as e:
-                logging.error(f"删除旧目标文件失败: {dest_path}: {str(e)}")
-                return False
-        
-        # 复制文件
+
+        # 临时文件必须和目标同目录，否则 os.replace 退化成跨卷复制，原子性就没了
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".fm_copy_", suffix=".tmp", dir=dest_dir or None)
+        os.close(fd)
         try:
-            shutil.copy2(source_path, dest_path)
-            logging.info(f"文件复制成功: {source_path} -> {dest_path}")
-            return True
+            # copy2 保留 mtime：同步时「谁更新」靠修改时间判定，时间丢了会反复覆盖
+            shutil.copy2(source_path, tmp_path)
+            os.replace(tmp_path, dest_path)
+            tmp_path = ""
         except Exception as e:
             logging.error(f"文件复制失败 {source_path} -> {dest_path}: {str(e)}")
             return False
+
+        logging.info(f"文件复制成功: {source_path} -> {dest_path}")
+        return True
     except Exception as e:
         logging.error(f"文件复制异常 {source_path} -> {dest_path}: {str(e)}")
         return False
+    finally:
+        # 半成品临时文件不能留在用户目录，否则下次扫描会把它当成真实文件
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def delete_file(file_path: str) -> bool:
     """
     删除文件
-    
+
+    注意：这里是永久删除，不进回收站。cleaner.py 的清理流程走它自己的
+    shutil.rmtree / move_to_recycle_bin，并不调用本函数；需要可恢复的删除
+    请显式使用回收站接口，不要指望本函数。
+
     Args:
         file_path: 文件路径
     
@@ -171,7 +188,10 @@ def delete_file(file_path: str) -> bool:
 def delete_directory(dir_path: str) -> bool:
     """
     删除目录
-    
+
+    不校验基准目录：调用方必须先确认 dir_path 确定属于本次操作范围，
+    否则一个算错的相对路径（"." / "C:\\"）就会递归清空整棵目录。
+
     Args:
         dir_path: 目录路径
     

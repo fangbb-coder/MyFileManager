@@ -243,4 +243,73 @@
 - 新增 `tests/test_dir_compare.py`（46 项）：目录树结构、四种差异状态、子树统计、哈希模式判定、忽略规则（文件 + 目录）、手动忽略、空目录、不存在目录、比较无写副作用、文本行级 diff、二进制字节 diff、文本/二进制判定、复制后差异同步。
 - 验证：`tests/test_all.py` 72 项；`tests/test_functional.py` 98 项；`tests/test_machine_profile.py` 35 项；`tests/test_folder_compare.py` 27 项；`tests/test_dir_compare.py` 46 项；GUI 冒烟通过（统计正确、展开全部、显示全部/仅差异切换、目录递归复制）。
 
+## 12. 只读审查缺陷修复（2026-12-30）
+
+> 来源：一份对 `fangbb-coder/MyFileManager` 的只读审查报告（P0/P1/P2/P3 共 30+ 项）。
+> 本轮把报告中列出的缺陷全部修复，并按报告建议把引擎与 GUI 物理分离。
+
+### 12.1 P0 —— 数据安全
+
+| 缺陷 | 修复 |
+|---|---|
+| **界面宣称「删除进回收站」，垃圾清理实际永久删除** | 新增 `DeletePolicy(RECYCLE/PURGE)`，`DELETE_POLICY_DEFAULT = RECYCLE`；新增唯一删除入口 `delete_path()`，所有删除链路（Cleaner / 同步 / 比较页 / 重复页 / 大文件页）统一走它。界面文案改由当前策略派生（`ui/components/policy_text.py`），不再出现与行为不符的承诺 |
+| **`%ROAMING%` 占位符未定义，7 条保护前缀静默失效** | `machine_profile.expand()` 增加 `_PLACEHOLDER_ALIASES`（ROAMING→APPDATA，大小写不敏感）；新增 `validate_profile()`；`all_targets_valid()` 增加「展开后不得残留 `%`」的启动断言 —— 规则写错会在启动时报错，而不是静默删数据 |
+| **「同时清空回收站」无超时死锁** | 改为「先建 Event 与结果位 → 再 `after(0)` 投递 → `wait(timeout=180)`」，超时则记警告并继续清理，界面不再卡死 |
+
+### 12.2 P1 —— 高风险
+
+| 缺陷 | 修复 |
+|---|---|
+| CLI / 无头模式绕过白名单，高级项无强确认与还原点 | 新增 `prepare_session()`（GUI 与 CLI 共用）：两侧都加载并 sanitize 白名单；高级项默认不执行，需显式 `--allow-advanced` 且为管理员；新增 `--dry-run`、`--recycle/--purge` |
+| 同步引擎缺源目录校验，可能清空目标目录 | 新增 `_validate_sync_roots()`（isdir + 可读 + 同目录）；`_scan_files()` 改为返回 `(files, errors)`，源目录不存在或扫描出错时 `sync_delete` 一律中止 |
+| 同步删除误删「源端读不到」的文件 | 读取失败计入 `errors`，`sync_delete` 仅在 `errors == 0` 时执行，否则降级为只报告差异 |
+| `copy_file` 覆盖前先删目标，失败即丢原文件 | 改为同目录临时文件 → `os.replace()` 原子替换，失败时原目标完好 |
+| `cleaner.py` 模块级 Tk 类导致引擎无法在无 GUI 环境导入 | 引擎物理拆分为 `engine/` 包（12 模块），零 tkinter 依赖；`cleaner.py` 薄壳化为启动入口 + Tk 界面（6756 → 2895 行） |
+
+### 12.3 P2 —— 正确性 / 性能 / 一致性
+
+- **扫描值与清理值不一致**：新增 `should_clean()` / `is_path_blocked()`，扫描与清理共用同一判定。目录不再因「含受保护子项」被整体跳过（那正是 `.env` 同目录临时文件删不掉的原因），改为逐文件判定。
+- **删除量统计虚高**：`_delete_collected` / `safe_remove_dir` / `_safe_remove_dir_with_whitelist` 改为删除后复核，按真实体积差额报告；`removed` 统一为**文件数**（回收站整目录删除也按包含的文件数计）。
+- **目录联接重复遍历**：新增 `_is_reparse_dir()`，三处 scandir 循环均跳过 junction / 重解析点。
+- **后台线程直接操作 Tk 控件**：`MainWindow._log / _set_status / _clear_log` 经 `_run_on_main()` 转投主线程。
+- **日志面板折叠时丢弃全部日志**：改为始终写入内存缓冲（上限 2000 行），展开时回放；折叠时以徽标提示 warn/err 数量。
+- **目录比较性能与编码回退**：二进制比较改为整块 `bytes ==` 判定后再定位差异块（并修掉「一长一短但公共部分相同被判一致」的漏判）；`_read_text` 改为 utf-8 严格 → gbk 严格 → latin-1 兜底（原实现是死代码，GBK 文件全成乱码）；`compare_trees` 增加 `cancel_event` 与分批进度；超大文本（>2MB）跳过行级 diff。
+- **重复文件页可整组删光**：删除前按组校验，整组全选时强提示且默认取消。
+- **相同文件页「删除选中行（两侧）」语义危险**：拆为「删除 A 侧选中」/「删除 B 侧选中」（回收站，可反悔）与次要位置的「删除此组两侧…」（两道确认 + 输入 DELETE + PURGE）。
+- **批量回收站部分失败返回 0 成功**：改为逐条 `os.path.exists` 复核，返回真实成功集合。
+
+### 12.4 P3 —— 细节
+
+- `_SHFILEOPSTRUCTW.fAnyOperationsAborted` 由 `c_bool` 改为 `c_int`（Win32 是 4 字节 BOOL）。
+- 清理空目录时不再 `rmdir` 目标目录本体（`remove_root` 默认 False）。
+- 同一 target 内按规范化路径去重（`%TEMP%` 与 `%LOCALAPPDATA%\Temp` 常指向同一目录）。
+- `_SKIP_DIRS` 补入 `.git .svn .hg node_modules __pycache__ .venv`，`_should_skip_dir` 真正生效。
+- 删除未使用的 `import gc`。
+- `protect_prefixes()` / `allowlist_paths()` 改为带源列表 key 的 `lru_cache`（热路径不再每次重新展开 20+ 条）。
+- 同步判定 mtime 容忍 2 秒（FAT / 网络盘精度）；双向冲突不再静默覆盖，生成 `.conflict` 副本；`stop()` 先记日志再关开关。
+
+### 12.5 架构：引擎与 GUI 分离
+
+- 新增 `engine/`（12 模块）：`targets / scanner / cleaner / fs_ops / winapi / analyzer / session / cli / disk / constants / profile`。
+- 判定标准：`python -c "import sys; sys.modules['tkinter']=None; import engine"` 成功，且 `engine/**/*.py` 无任何 tkinter 导入、无模块级 `ctypes.windll`。
+- `cleaner.py` 改为薄壳：逐符号从 engine 导入（不用 `*`），保留全部 Tk 界面与启动入口。
+- `DELETE_POLICY` 等运行期可变的引擎状态通过模块级 `__getattr__` 动态转发到 `engine.targets` —— 修复薄壳化引入的快照问题（此前 UI 切换到「永久删除」后引擎仍走回收站）。
+
+### 12.6 测试
+
+| 套件 | 结果 |
+|---|---|
+| `test_all.py` | 72 / 0 |
+| `test_functional.py` | 98 / 0 |
+| `test_machine_profile.py` | 35 / 0 |
+| `test_folder_compare.py` | 27 / 0 |
+| `test_dir_compare.py` | 46 / 0 |
+| `test_sync_safety.py`（新增 92 项） | 92 / 0 |
+| `test_engine_import.py`（新增 16 项） | 16 / 0 |
+| `test_ui_components.py`（新增 135 项） | 135 / 0 |
+| `test_ui_pages.py`（新增 50 项，替身 core） | 50 / 0 |
+| `smoke_ui_pages_real_core.py`（新增 17 项，真引擎八页冒烟） | 17 / 0 |
+
+静态断言类用例改为扫描「cleaner.py + engine/」的合并源码，mock 目标按 `obj.__module__` 动态定位 —— 实现搬家后不再误报。
+
 

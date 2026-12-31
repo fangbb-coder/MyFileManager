@@ -89,7 +89,10 @@ def test_compare_only():
         a.mkdir()
         b.mkdir()
         _make_tree(a, {"same.txt": b"hello", "only_a.txt": b"aaa", "diff.txt": b"111"})
-        _make_tree(b, {"same.txt": b"hello", "only_b.txt": b"bbb", "diff.txt": b"222"})
+        # diff.txt 用**不同大小**,消除「同大小同 mtime」歧义:
+        # 默认按 size+mtime 判定,同毫秒写出的同大小文件可能被判相同(见 file_sync 注释),
+        # 这条用例要验证的是「四种状态识别」,不该依赖 mtime 的运气。
+        _make_tree(b, {"same.txt": b"hello", "only_b.txt": b"bbb", "diff.txt": b"22222"})
 
         # 对齐 same.txt 的修改时间：默认模式(size+mtime)才可能判为相同
         import os as _os

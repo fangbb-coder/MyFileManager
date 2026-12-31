@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+from functools import lru_cache
 from pathlib import Path
 
 # ====================== 档案元信息 ======================
@@ -486,11 +487,60 @@ MACHINE_TARGETS = [
 
 # ====================== 路径工具 ======================
 
+# 非标准占位符 → 真实环境变量。Windows 没有 ROAMING 这个变量,
+# %APPDATA% 就是你想要的那个 「AppData\Roaming」。
+# 不映射的后果(审查报告 P0-2):os.path.expandvars 对未知变量原样返回,
+# 于是保护前缀变成字面量 "%roaming%/..."，is_protected() 永远返回 False ——
+# 该保护的数据(微信聊天记录 / WPS 自动备份 / Trae AI 对话库)保护边界直接消失。
+_PLACEHOLDER_ALIASES = {
+    "ROAMING": "APPDATA",
+    "LOCALAPPDATA": "LOCALAPPDATA",      # 本身是标准变量,列出来只为可读
+    "COMMONAPPDATA": "PROGRAMDATA",
+    "LOCAL": "LOCALAPPDATA",
+}
+
+_ALIAS_RE = re.compile(r"%(" + "|".join(_PLACEHOLDER_ALIASES) + r")%", re.IGNORECASE)
+
+
+def _expand_aliases(text: str) -> str:
+    """把非标准 %VAR% 换成标准变量名(大小写不敏感),其余原样保留。"""
+    def _repl(m):
+        name = m.group(1).upper()
+        canonical = _PLACEHOLDER_ALIASES.get(name)
+        return f"%{canonical}%" if canonical else m.group(0)
+    return _ALIAS_RE.sub(_repl, text)
+
+
 def expand(path: str) -> str:
-    """展开 %VAR% 环境变量并规整路径(不要求存在)。"""
-    p = os.path.expandvars(path)
+    """展开 %VAR% 环境变量并规整路径(不要求存在)。
+
+    展开顺序:别名归一化 → expandvars → expanduser → normpath。
+    别名归一化放在最前面,所以 %ROAMING% 与 %APPDATA% 得到同一结果。
+    """
+    p = os.path.expandvars(_expand_aliases(str(path)))
     p = os.path.expanduser(p)
     return os.path.normpath(p)
+
+
+def validate_profile() -> dict:
+    """检查所有规则条目是否都能真正展开。返回残留问题清单(空 = 健康)。
+
+    引擎侧(cleaner.py)在建表时会 assert 这份清单为空 —— 宁可启动即报错,
+    也不要保护规则静默失效后删掉用户数据。
+    """
+    residue = []
+    for p in PROTECT_PREFIXES:
+        if "%" in expand(p):
+            residue.append(("PROTECT_PREFIXES", p))
+    for p in DELETE_ALLOWLIST:
+        if "%" in expand(p):
+            residue.append(("DELETE_ALLOWLIST", p))
+    for t in MACHINE_TARGETS:
+        for attr in ("paths", "roots", "scan_roots"):
+            for p in (t.get(attr) or []):
+                if "%" in expand(p):
+                    residue.append((f"MACHINE_TARGETS[{t.get('id')}].{attr}", p))
+    return {"ok": not residue, "residue": residue}
 
 
 def _norm(path: str) -> str:
@@ -498,14 +548,41 @@ def _norm(path: str) -> str:
     return os.path.normpath(path).lower().replace("\\", "/")
 
 
-def protect_prefixes() -> list:
+# 保护前缀 / 豁免清单的展开结果与路径无关,只需算一次。
+# 热路径(is_protected / is_whitelisted)对每个文件都会问一次,
+# 每次都重新 expandvars 20+ 条是纯粹的浪费。
+#
+# 缓存要跟着「源列表的当前内容」走,而不是只算一次就永久钉住 ——
+# 测试与运行期都可能替换模块级的 PROTECT_PREFIXES / DELETE_ALLOWLIST,
+# 只认首次计算会让这些修改静默失效(表现出来就是「豁免不生效」)。
+def _source_key(items) -> tuple:
+    return tuple(items or ())
+
+
+@lru_cache(maxsize=8)
+def _cached_prefixes(key: tuple) -> tuple:
+    return tuple(_norm(expand(p)) for p in key)
+
+
+@lru_cache(maxsize=8)
+def _cached_allowlist(key: tuple) -> tuple:
+    return tuple(_norm(expand(p)) for p in key)
+
+
+def protect_prefixes() -> tuple:
     """展开后的保护前缀(小写正斜杠形式)。"""
-    return [_norm(expand(p)) for p in PROTECT_PREFIXES]
+    return _cached_prefixes(_source_key(PROTECT_PREFIXES))
 
 
-def allowlist_paths() -> list:
+def allowlist_paths() -> tuple:
     """展开后的精确豁免路径(小写正斜杠形式)。"""
-    return [_norm(expand(p)) for p in DELETE_ALLOWLIST]
+    return _cached_allowlist(_source_key(DELETE_ALLOWLIST))
+
+
+def reload_paths_cache() -> None:
+    """清空展开缓存(运行期整体换掉规则表时调用;只改内容不需要)。"""
+    _cached_prefixes.cache_clear()
+    _cached_allowlist.cache_clear()
 
 
 def is_allowlisted(path: str) -> bool:

@@ -5,7 +5,13 @@ from tkinter import ttk
 
 from ui.components.buttons import make_button
 from ui.components.cards import Card, HintLabel, MetricCard, SectionTitle
+from ui.pages._common import describe_delete_policy
 from ui.theme import tokens
+
+# 概览页自己没有删除动作：policy_text.PAGE_POLICY 里没有 "overview" 键，
+# 传一个未登记的页面键会让它退回引擎默认策略（DELETE_POLICY_DEFAULT），
+# 而不是踩到 review/只读那一档。
+_PAGE_KEY = "overview"
 
 
 class OverviewPage(tk.Frame):
@@ -42,14 +48,27 @@ class OverviewPage(tk.Frame):
         self.rows_host = tk.Frame(self.disk_card.body, bg=WC.CARD)
         self.rows_host.pack(fill=tk.BOTH, expand=True)
 
-        hint = HintLabel(
-            self, core, "清理前请确认勾选项；删除默认移入回收站，可恢复。",
-        )
-        hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.SM, 0))
+        # P0-1：这句以前写死「删除默认移入回收站，可恢复」，与垃圾清理主链路
+        # 的实际行为不符。现在由 policy_text 按真实策略生成，策略一变跟着变。
+        self.hint = HintLabel(self, core, self._delete_notice())
+        self.hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.SM, 0))
 
         self.disk_card.pack(fill=tk.BOTH, expand=True)
 
         self.refresh()
+
+    def _delete_notice(self):
+        """概览没有自己的删除动作，用引擎默认策略说明（来自 policy_text）。"""
+        return f"清理前请确认勾选项；{describe_delete_policy(self.core, page=_PAGE_KEY)}"
+
+    def _sync_delete_hint(self):
+        """删除策略可能在设置页被改过，回到概览时刷新这句提示。"""
+        try:
+            text = self._delete_notice()
+            if self.hint.cget("text") != text:
+                self.hint.config(text=text)
+        except Exception:
+            pass
 
     def _drives(self):
         """枚举可用盘符(复用引擎层实现,排除光驱与不存在的盘符)。"""
@@ -61,6 +80,7 @@ class OverviewPage(tk.Frame):
 
     def refresh(self):
         WC = self.core.WC
+        self._sync_delete_hint()
         for child in self.rows_host.winfo_children():
             child.destroy()
 

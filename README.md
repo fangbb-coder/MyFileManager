@@ -257,6 +257,15 @@ python cleaner.py --clean --ids machine_wps_addon_pool,machine_app_cache_sweep -
 
 # 机器可读输出
 python cleaner.py --scan --json
+
+# 先看清楚要做什么，再决定是否执行（不写任何文件）
+python cleaner.py --clean --level local --dry-run
+
+# 高级项（组件存储 / 休眠 / 卷影副本）默认不执行，确需执行要显式开关
+python cleaner.py --clean --level all --yes --allow-advanced
+
+# 永久删除（默认是移入回收站，可恢复）
+python cleaner.py --clean --level safe --yes --purge
 ```
 
 | 参数 | 说明 |
@@ -264,9 +273,15 @@ python cleaner.py --scan --json
 | `--profile` | 打印规则档案：探测结果、保护名单、豁免清单 |
 | `--scan` | 只扫描不删，输出按体积排序的清单 |
 | `--clean` | 执行清理 |
+| `--dry-run` | 只列出将要执行的动作，不写任何文件、不执行任何系统命令 |
+| `--allow-advanced` | 允许执行高级项（ResetBase / 关闭休眠 / 删卷影副本，不可逆）|
+| `--recycle` / `--purge` | 删除方式：回收站（默认，可恢复）/ 永久删除 |
 | `--level` | `safe` / `local` / `caution` / `advanced` / `all` |
 | `--ids` | 指定清理项 id，逗号分隔 |
 | `--drive` | 目标磁盘（`D` / `D:` 均可），默认系统盘 |
+
+> **CLI 与 GUI 行为一致**：两边都走同一个 `prepare_session()` —— 都加载用户白名单，
+> 都默认拒绝高级项（除非显式 `--allow-advanced` 且是管理员），非系统盘都不执行系统级命令。
 | `--json` | 机器可读输出 |
 | `--yes` | 免确认 |
 
@@ -317,9 +332,12 @@ python cleaner.py --scan     # 无头扫描
 | 精确豁免 | 豁免优先于目录保护，避免「报告显示 0 释放」的假象 |
 | 系统还原点 | 清理前可创建还原点，高级操作前强制创建，出错可回滚 |
 | 文件白名单 | 支持按扩展名和路径前缀配置，保护重要文件不被误删 |
-| 回收站优先 | 批量删除走系统回收站 API，全部可恢复，不做永久删除 |
+| **删除方式可选** | 默认移入回收站（可恢复）；设置页可切换为永久删除，界面上任何「可恢复」的字样都由当前策略派生，不会与实际行为脱节 |
+| **单一删除入口** | 所有删除走 `delete_path()`，回收站/永久由 `DeletePolicy` 一处决定；扫描与清理用同一个「能不能删」判定，扫出来的数字就是真能删掉的 |
+| **保护规则可自证** | 启动时校验保护名单能完整展开（不再有 `%ROAMING%` 这类静默失效），规则写错会在启动时报错而不是「显示 0 释放」 |
 | 只读比较 | 目录比较入口零写操作 |
 | 默认内容判定 | MD5 为默认判定依据，避开「同秒同大小文件」误判 |
+| 同步安全 | 源目录不存在或扫描出错时不会执行同步删除（避免把目标目录清空）；覆盖复制先写临时文件再原子替换，失败不丢原文件 |
 
 ---
 
@@ -339,33 +357,52 @@ python cleaner.py --scan     # 无头扫描
 
 ```
 C盘清理工具/
-├── cleaner.py           # 主程序（扫描 + 清理 + GUI + 无头 CLI）
+├── cleaner.py           # 启动入口 + 全部 Tk 界面（引擎已迁到 engine/，本文件是薄壳）
+├── engine/              # 引擎层：零 tkinter 依赖，可单独 import
+│   ├── targets.py       # CleanTarget / Level / Kind / DeletePolicy / 清理项目录表
+│   ├── scanner.py       # 白名单与保护判定 / 各 kind 扫描 / Scanner
+│   ├── cleaner.py       # delete_path（唯一删除入口）/ Cleaner
+│   ├── fs_ops.py        # 遍历 / 体积统计 / 安全删除
+│   ├── winapi.py        # 管理员 / 盘符 / 还原点 / 回收站
+│   ├── analyzer.py      # 大文件 / 目录体积 / 重复文件
+│   ├── session.py       # prepare_session（GUI 与 CLI 共用的会话准备）
+│   ├── cli.py           # 无头模式与 CLI
+│   └── disk.py, constants.py, profile.py
 ├── machine_profile.py   # 规则档案（保护名单 / 本机优化项 / 缓存发现规则）
 ├── file_sync.py         # 文件夹同步 / 跨目录相同文件比对引擎
 ├── dir_compare.py       # 目录树比较 / 文本行级 diff / 二进制字节差异
-├── fm_utils.py          # 文件信息 / 哈希 / 复制 / 忽略规则工具
+├── fm_utils.py          # 文件信息 / 哈希 / 复制（原子替换） / 忽略规则工具
 ├── cleaner.spec         # PyInstaller 打包配置
 ├── ui/                  # 桌面 UI（主题 / 组件 / 页面 / 主窗口）
 │   ├── app.py           # MainWindow：侧边栏 + 页头 + 页面栈 + 日志抽屉
 │   ├── theme/           # tokens / styles / recolor
-│   ├── components/      # 按钮 / 卡片 / 侧边栏 / 页头 / 进度 / 日志抽屉 / 对话框
+│   ├── components/      # 按钮 / 卡片 / 侧边栏 / 页头 / 进度 / 日志抽屉 / TaskRunner
 │   └── pages/           # 概览 / 垃圾清理 / 大文件 / 文件夹大小 / 重复文件 / 文件夹同步 / 相同文件比对 / 设置
 ├── UI_AUDIT.md          # UI 审计记录
 ├── DESIGN.md            # 设计系统（颜色 / 字体 / 间距 / 组件规格）
 ├── CHANGES.md           # 改动记录
+├── docs/FIX_PLAN_T1.md  # 引擎层修复规范（删除策略 / 统一判定 / 会话准备）
 ├── 运行.bat              # 一键启动（Python 开发模式）
 ├── 打包.bat / build.bat  # 一键打包成 exe
 ├── app.ico              # 应用图标
 ├── tests/
-│   ├── test_all.py              # 主测试套件
-│   ├── test_functional.py       # 功能测试
-│   ├── test_machine_profile.py  # 规则档案 / 引擎能力测试
-│   ├── test_folder_compare.py   # 同步与复制测试
-│   ├── test_dir_compare.py      # 目录树比较 / 内容 diff 测试
+│   ├── test_all.py              # 主测试套件（72 项）
+│   ├── test_functional.py       # 功能测试（98 项）
+│   ├── test_machine_profile.py  # 规则档案 / 引擎能力（35 项）
+│   ├── test_folder_compare.py   # 同步与复制（27 项）
+│   ├── test_dir_compare.py      # 目录树比较 / 内容 diff（46 项）
+│   ├── test_sync_safety.py      # 同步安全回归（92 项）
+│   ├── test_engine_import.py    # 引擎可独立导入（16 项）
+│   ├── test_ui_components.py    # UI 组件（135 项）
+│   ├── test_ui_pages.py         # 页面层（50 项）
+│   ├── smoke_ui_pages_real_core.py  # 真引擎八页冒烟（17 项）
 │   └── test_utils.py, mocks.py
 └── dist/
     └── 文件管理大师V1.0.exe    # 打包好的单文件 exe
 ```
+
+> **引擎可单独 import**：`python -c "import sys; sys.modules['tkinter']=None; import engine"` 在无
+> tkinter 的环境下也能成功，因此引擎逻辑可以在 CI / Linux 上测试，不必先伪造 GUI。
 
 ### 重新打包
 
