@@ -258,6 +258,7 @@ def main():
     section("Cleaner.clean_target - command 类型(白名单允许,MockSubprocessRun)")
 
     sys.path.insert(0, str(Path(__file__).parent))
+    sys.path.insert(0, str(Path(__file__).parent.parent))
     from mocks import MockSubprocessRun
 
     # 白名单内 id 用 MockSubprocessRun 拦截,验证 subprocess.run 拿到的 argv 严格来自白名单构造器
@@ -479,6 +480,7 @@ def main():
 
     import sys as _sys
     _sys.path.insert(0, str(Path(__file__).parent))
+    _sys.path.insert(0, str(Path(__file__).parent.parent))
     from test_utils import FakeFsConfig, fake_windows_fs
 
     # 在 %TEMP% 下构造 fake C 盘

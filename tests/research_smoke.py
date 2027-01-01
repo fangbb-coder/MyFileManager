@@ -28,6 +28,7 @@ from pathlib import Path
 TESTS_DIR = Path(__file__).parent
 sys.path.insert(0, str(TESTS_DIR.parent))  # 加载 cleaner
 sys.path.insert(0, str(TESTS_DIR))          # 加载 test_utils, mocks
+sys.path.insert(0, str(TESTS_DIR.parent))   # 仓库根优先:避免 tests/ui 遮蔽 ui 包
 
 # 必须先 import test_utils,再 mocks(避免 mocks 依赖 cleaner)
 import test_utils

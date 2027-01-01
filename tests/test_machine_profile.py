@@ -22,8 +22,8 @@ import tempfile
 import shutil
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))  # 仓库根必须在最前:tests/ui 会遮蔽仓库根的同名 ui 包
 
 import cleaner
 import machine_profile as mp

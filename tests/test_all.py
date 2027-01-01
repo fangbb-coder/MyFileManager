@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))  # for test_utils, mocks
+sys.path.insert(0, str(Path(__file__).parent.parent))  # 仓库根优先:避免 tests/ui 遮蔽 ui 包
 
 from cleaner import (
     human_size, get_disk_usage, calculate_dir_size,

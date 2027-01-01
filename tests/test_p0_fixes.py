@@ -36,6 +36,7 @@ import machine_profile as mp
 # 断言一字未改,只跟随符号位置。
 from engine import targets as engine_targets
 from engine import winapi as engine_winapi
+from ui.pages import junk_files as junk_page
 
 
 # ====================== 公共工具 ======================
@@ -446,7 +447,7 @@ class RecycleWaitTests(_BaseTest):
                 tab._rb_event.set()
 
         tab._confirm_and_empty_recycle = _confirm
-        with mock.patch.object(cleaner, "_RB_CONFIRM_TIMEOUT", 0.5):
+        with mock.patch.object(junk_page, "_RB_CONFIRM_TIMEOUT", 0.5):
             done = {}
 
             def _run():
@@ -461,7 +462,7 @@ class RecycleWaitTests(_BaseTest):
 
     def test_wait_times_out(self):
         tab = _make_tab(_FakeParent(), [])
-        with mock.patch.object(cleaner, "_RB_CONFIRM_TIMEOUT", 0.2):
+        with mock.patch.object(junk_page, "_RB_CONFIRM_TIMEOUT", 0.2):
             started = time.time()
             ok = tab._request_recycle_empty(0)
             elapsed = time.time() - started
@@ -474,7 +475,7 @@ class RecycleWaitTests(_BaseTest):
         tab = _make_tab(parent, logs)
         tab.cleaner = _FakeCleaner({"freed": 0, "removed": 2, "recycled": 100,
                                     "errors": 0, "skipped": 0})
-        with mock.patch.object(cleaner, "_RB_CONFIRM_TIMEOUT", 0.2):
+        with mock.patch.object(junk_page, "_RB_CONFIRM_TIMEOUT", 0.2):
             tab._clean_worker(["target"])
         self.assertTrue(any(cb == tab._clean_done for cb in parent.calls),
                         "超时路径也必须调度 _clean_done")
@@ -491,7 +492,7 @@ class RecycleWaitTests(_BaseTest):
         tab._set_drive_enabled = lambda *a, **k: None
         tab.scan_results = {}
         tab._clean_result = {"recycled": 3 * 1024 * 1024, "freed": 0}
-        with mock.patch.object(cleaner.messagebox, "showinfo") as info:
+        with mock.patch.object(junk_page.messagebox, "showinfo") as info:
             cleaner.CleanerTab._clean_done(tab)   # 调真实实现,不是 _make_tab 里的替身
         text = info.call_args[0][1]
         self.assertIn("回收站", text)
