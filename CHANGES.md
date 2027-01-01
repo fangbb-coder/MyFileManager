@@ -527,3 +527,71 @@ git check-ignore -v dist/foo.exe            # .gitignore:21:dist/*.exe
 1. `console=False` 打包产物双击启动：非管理员 / 保守模式两条提示不再中断进程（沙箱只能用「已关闭 stdout + 子进程」等价复现，不能替代真实 windowed exe）；
 2. PyInstaller 产物同步覆盖被占用目标文件时，`_failures` 文案与进度条收尾在界面上的实际观感（逻辑层已用打桩 `copy_file` 覆盖）；
 3. master 未取的 `runtime_tmpdir` 一项：团队副本当前 spec 仍为 `None`，若在安全软件重定向 `%TEMP%` 的机器上出现 "Could not create temporary directory!"，需另行评估（本轮未改）。
+
+## 15. 批次 4：engine 拆分（架构改造，2027-01-01）
+
+目标：把 7488 行的单文件 `cleaner.py` 按职责拆成 `engine/`（引擎层）+ `ui/`（界面层），
+`cleaner.py` 收敛为兼容壳；**本批不做任何行为变更**。
+
+### 15.1 新增引擎模块（`engine/`）
+
+| 文件 | 行数 | 职责 |
+|---|---|---|
+| `engine/targets.py` | 1835 | 本机档案加载与保守模式、常量与日志、`CleanTarget`/`Level`/`Kind`、清理项规格、白名单读写、`DeletePolicy`/`DeleteResult`/`DeleteContext`、`_norm_key` 与 `delete_block_reason` |
+| `engine/winapi.py` | 284 | `is_admin`、DPI、`list_drives`、`get_disk_usage`、还原点、回收站 `move_to_recycle_bin(_batch)` / `empty_recycle_bin` |
+| `engine/fs_ops.py` | 885 | 路径展开、`human_size`、原子复制、安全删除、目录统计、scandir 遍历、**唯一删除入口** `delete_one`/`delete_many`/`delete_path(s)` |
+| `engine/scanner.py` | 481 | 四类扫描策略 + `Scanner` |
+| `engine/session.py` | 202 | `CleanSession` / `prepare_clean_session` |
+| `engine/cleaner.py` | 291 | `Cleaner` 执行器 |
+| `engine/analyzer.py` | 401 | `Analyzer`（大文件 / 文件夹 / 重复） |
+| `engine/cli.py` | 516 | `run_cli` / `run_headless` / `_safe_print` / usage |
+| `engine/__init__.py` | 141 个符号 | 引擎层导出面 |
+
+### 15.2 新增/改造界面模块（`ui/`）
+
+| 文件 | 改动 |
+|---|---|
+| `ui/theme/palette.py` | 新增：`WC` / `_LightTheme` / `_DarkTheme` / `ThemeManager` / `apply_theme`（纯数据，不 import tkinter） |
+| `ui/components/legacy.py` | 新增：旧 Tk 组件（`Card` / `wechat_button` / 强确认弹窗 / 回收站体积）+ 无 tkinter 时的 `tk` 垫片与 `TK_AVAILABLE` |
+| `ui/pages/junk_files.py` | 由「转发 `core.CleanerTab` 的薄封装」改为 `CleanerTab` **实装** + `JunkFilesPage` 包装 |
+| `ui/pages/large_files.py` | 同上（`BigFilesTab` / `LargeFilesPage`） |
+| `ui/pages/folder_size.py` | 同上（`FolderSizeTab` / `FolderSizePage`） |
+| `ui/pages/duplicate_files.py` | 同上（`DuplicateTab` / `DuplicateFilesPage`） |
+| `ui/legacy_app.py` | 新增：旧版 `MainWindow`（新版 UI 启动失败时的回退） |
+
+### 15.3 入口与构建
+
+| 文件 | 改动 |
+|---|---|
+| `cleaner.py` | 7488 → 259 行：只保留 `main()`、`if __name__`、engine 全量再导出、UI 名字的模块级 `__getattr__`；**不含任何 Tk 类** |
+| `cleaner.spec` | `hiddenimports` 增加 `*collect_submodules('engine')` |
+| `build.bat` | 临时构建目录同步复制 `engine/`；补上此前漏拷的 `dir_compare.py`（`ui/pages/folder_sync.py` 依赖它） |
+
+### 15.4 唯一的行为等价改写（仅 1 处）
+
+`run_headless()` 在无头报告落盘后会弹一个提示框，原实现直接在引擎里 `import tkinter`。
+引擎层不允许 import tkinter，故改为调用可选钩子 `_report_notifier`（默认 `None`），
+由 `cleaner.py` 兼容壳在 tkinter 可用时接到原弹窗实现 —— 经 `python cleaner.py` 启动时行为与拆分前一致。
+
+### 15.5 测试调整（只改指向，不放宽断言）
+
+| 位置 | 调整 |
+|---|---|
+| `tests/test_p0_fixes.py` | 档案状态/删除策略/回收站替身/回收站等待超时的打桩改到 `engine.targets` / `engine.winapi` / `ui.pages.junk_files`；`_DELETE_MODE` 状态注入同步搬家 |
+| `tests/engine/test_prepare_session.py` | `load_whitelist`/`profile_conservative`/`is_admin`/`create_restore_point`/`_safe_input`/`Scanner`/`Cleaner` 打桩改到 `engine.targets`/`engine.winapi`/`engine.cli` |
+| `tests/ui/test_clean_session_flow.py` | `messagebox`/`threading`/`get_delete_mode`/`Cleaner` 打桩改到 `ui.pages.junk_files` |
+| `tests/static/test_single_delete_entry.py` | 扫描范围补 `engine/`，白名单键跟随文件搬移（否则该门禁会因「扫不到删除调用」而静默失效） |
+| `tests/{test_machine_profile,test_functional,test_all,research_smoke}.py` | 修正 `sys.path` 顺序：把仓库根放在 `tests/` 之前，避免 `tests/ui` 遮蔽仓库根的 `ui` 包 |
+
+所有断言文本未改动。
+
+### 15.6 验收（Linux 沙箱实测）
+
+```
+python -m unittest discover -s tests -t .   # Ran 100 tests ... OK
+grep -rn "tkinter" engine/                  # 仅 docstring 提到,无 import
+python -c "import sys; sys.modules['tkinter']=None; import cleaner"   # OK
+```
+
+拆分前后「非空代码行」逐行比对：仅原模块 docstring 与
+`if TK_AVAILABLE and "--cli" not in sys.argv:` 一行被等价改写，无代码丢失。

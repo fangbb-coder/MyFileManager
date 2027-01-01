@@ -17,9 +17,11 @@ copy /y cleaner.py "%TMPBUILD%\" >nul
 copy /y machine_profile.py "%TMPBUILD%\" >nul
 copy /y file_sync.py "%TMPBUILD%\" >nul
 copy /y fm_utils.py "%TMPBUILD%\" >nul
+copy /y dir_compare.py "%TMPBUILD%\" >nul
 copy /y cleaner.spec "%TMPBUILD%\" >nul
 copy /y app.ico "%TMPBUILD%\" >nul
 xcopy /e /i /q /y ui "%TMPBUILD%\ui\" >nul
+xcopy /e /i /q /y engine "%TMPBUILD%\engine\" >nul
 
 echo [1/3] 正在打包文件管理大师 V1.0 ...
 pushd "%TMPBUILD%"

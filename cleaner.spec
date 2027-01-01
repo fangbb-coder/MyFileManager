@@ -69,6 +69,8 @@ hiddenimports = [
     'dir_compare',                # Beyond Compare 风格目录树比较 / 文本二进制内容比较
     # ---- 新版 UI 包(ui.app 在 main() 内动态导入,静态分析不到) ----
     *collect_submodules('ui'),
+    # ---- 引擎层包(cleaner.py 顶层导入,静态分析可发现;显式列出便于审计) ----
+    *collect_submodules('engine'),
 ]
 
 a = Analysis(
