@@ -26,6 +26,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import cleaner
+from engine import targets as engine_targets
+from engine import winapi as engine_winapi
 
 ADVANCED_COMMANDS = ("hibernation_disable", "vss_shadow_cleanup",
                      "dism_component_cleanup", "dism_resetbase",
@@ -67,7 +69,7 @@ class WhitelistRequiredTests(unittest.TestCase):
 
     def test_session_loads_whitelist_once_and_passes_it_on(self):
         wl = {"extensions": [".env"], "path_prefixes": []}
-        with mock.patch.object(cleaner, "load_whitelist", return_value=wl) as loader:
+        with mock.patch.object(engine_targets, "load_whitelist", return_value=wl) as loader:
             session = cleaner.prepare_clean_session(["user_temp"])
         self.assertTrue(session.ok, session.message)
         self.assertEqual(1, loader.call_count, "白名单只允许读一次")
@@ -76,7 +78,7 @@ class WhitelistRequiredTests(unittest.TestCase):
     def test_empty_whitelist_is_logged(self):
         """>白名单为空时也要留痕(标准 §3.2.1)。"""
         logs = []
-        with mock.patch.object(cleaner, "load_whitelist",
+        with mock.patch.object(engine_targets, "load_whitelist",
                                return_value={"extensions": [], "path_prefixes": []}):
             session = cleaner.prepare_clean_session(["user_temp"], log=logs.append)
         self.assertTrue(session.ok, session.message)
@@ -88,22 +90,22 @@ class WhitelistRequiredTests(unittest.TestCase):
 class AdvancedGateTests(unittest.TestCase):
     def setUp(self):
         wl = {"extensions": [], "path_prefixes": []}
-        patcher = mock.patch.object(cleaner, "load_whitelist", return_value=wl)
+        patcher = mock.patch.object(engine_targets, "load_whitelist", return_value=wl)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def test_advanced_refused_without_flag(self):
         # 管理员场景:高级项不会被权限筛选剔除,才能走到门禁
-        with mock.patch.object(cleaner, "is_admin", return_value=True), \
-             mock.patch.object(cleaner, "create_restore_point", return_value=True):
+        with mock.patch.object(engine_winapi, "is_admin", return_value=True), \
+             mock.patch.object(engine_winapi, "create_restore_point", return_value=True):
             session = cleaner.prepare_clean_session(["dism_resetbase"])
         self.assertFalse(session.ok)
         self.assertIn("--allow-advanced", session.message)
         self.assertFalse(session.needs_restore_point)
 
     def test_advanced_allowed_with_flag(self):
-        with mock.patch.object(cleaner, "is_admin", return_value=True), \
-             mock.patch.object(cleaner, "create_restore_point", return_value=True):
+        with mock.patch.object(engine_winapi, "is_admin", return_value=True), \
+             mock.patch.object(engine_winapi, "create_restore_point", return_value=True):
             session = cleaner.prepare_clean_session(
                 ["dism_resetbase"], allow_advanced=True)
         self.assertTrue(session.ok, session.message)
@@ -113,8 +115,8 @@ class AdvancedGateTests(unittest.TestCase):
 
     def test_advanced_allowed_by_gui_confirm_callback(self):
         confirm = mock.Mock(return_value=True)
-        with mock.patch.object(cleaner, "is_admin", return_value=True), \
-             mock.patch.object(cleaner, "create_restore_point", return_value=True):
+        with mock.patch.object(engine_winapi, "is_admin", return_value=True), \
+             mock.patch.object(engine_winapi, "create_restore_point", return_value=True):
             session = cleaner.prepare_clean_session(
                 ["dism_resetbase"], allow_advanced=False,
                 confirm_advanced=confirm)
@@ -123,16 +125,16 @@ class AdvancedGateTests(unittest.TestCase):
         self.assertEqual(["dism_resetbase"], [t["id"] for t in confirm.call_args[0][0]])
 
     def test_advanced_cancelled_by_gui_confirm_callback(self):
-        with mock.patch.object(cleaner, "is_admin", return_value=True), \
-             mock.patch.object(cleaner, "create_restore_point", return_value=True):
+        with mock.patch.object(engine_winapi, "is_admin", return_value=True), \
+             mock.patch.object(engine_winapi, "create_restore_point", return_value=True):
             session = cleaner.prepare_clean_session(
                 ["dism_resetbase"], confirm_advanced=lambda _adv: False)
         self.assertFalse(session.ok)
         self.assertIn("取消", session.message)
 
     def test_non_admin_advanced_commands_are_dropped(self):
-        with mock.patch.object(cleaner, "is_admin", return_value=False), \
-             mock.patch.object(cleaner, "create_restore_point", return_value=False):
+        with mock.patch.object(engine_winapi, "is_admin", return_value=False), \
+             mock.patch.object(engine_winapi, "create_restore_point", return_value=False):
             session = cleaner.prepare_clean_session(None, level="advanced",
                                                     allow_advanced=True)
         self.assertTrue(session.ok, session.message)
@@ -143,7 +145,7 @@ class AdvancedGateTests(unittest.TestCase):
                             for s in session.skipped))
 
     def test_conservative_mode_drops_advanced(self):
-        with mock.patch.object(cleaner, "profile_conservative", return_value=True):
+        with mock.patch.object(engine_targets, "profile_conservative", return_value=True):
             session = cleaner.prepare_clean_session(
                 ["user_temp", "windows_old"], allow_advanced=True)
         self.assertTrue(session.ok, session.message)
@@ -157,13 +159,13 @@ class AdvancedGateTests(unittest.TestCase):
 class RestorePointTests(unittest.TestCase):
     def setUp(self):
         wl = {"extensions": [], "path_prefixes": []}
-        patcher = mock.patch.object(cleaner, "load_whitelist", return_value=wl)
+        patcher = mock.patch.object(engine_targets, "load_whitelist", return_value=wl)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def test_admin_advanced_restore_failure_aborts(self):
-        with mock.patch.object(cleaner, "is_admin", return_value=True), \
-             mock.patch.object(cleaner, "create_restore_point", return_value=False):
+        with mock.patch.object(engine_winapi, "is_admin", return_value=True), \
+             mock.patch.object(engine_winapi, "create_restore_point", return_value=False):
             session = cleaner.prepare_clean_session(
                 ["dism_resetbase"], allow_advanced=True)
         self.assertFalse(session.ok)
@@ -171,8 +173,8 @@ class RestorePointTests(unittest.TestCase):
         self.assertFalse(session.restore_point_ok)
 
     def test_restore_point_created_once(self):
-        with mock.patch.object(cleaner, "is_admin", return_value=True), \
-             mock.patch.object(cleaner, "create_restore_point",
+        with mock.patch.object(engine_winapi, "is_admin", return_value=True), \
+             mock.patch.object(engine_winapi, "create_restore_point",
                                return_value=True) as creator:
             session = cleaner.prepare_clean_session(
                 ["dism_resetbase"], allow_advanced=True)
@@ -180,8 +182,8 @@ class RestorePointTests(unittest.TestCase):
         creator.assert_called_once()
 
     def test_dry_run_skips_restore_point(self):
-        with mock.patch.object(cleaner, "is_admin", return_value=True), \
-             mock.patch.object(cleaner, "create_restore_point",
+        with mock.patch.object(engine_winapi, "is_admin", return_value=True), \
+             mock.patch.object(engine_winapi, "create_restore_point",
                                return_value=True) as creator:
             session = cleaner.prepare_clean_session(
                 ["dism_resetbase"], allow_advanced=True, dry_run=True)
@@ -190,7 +192,7 @@ class RestorePointTests(unittest.TestCase):
         creator.assert_not_called()
 
     def test_no_advanced_no_restore_point(self):
-        with mock.patch.object(cleaner, "create_restore_point",
+        with mock.patch.object(engine_winapi, "create_restore_point",
                                return_value=True) as creator:
             session = cleaner.prepare_clean_session(["user_temp"])
         self.assertTrue(session.ok, session.message)
@@ -203,7 +205,7 @@ class RestorePointTests(unittest.TestCase):
 class FilterAndPolicyTests(unittest.TestCase):
     def setUp(self):
         wl = {"extensions": [], "path_prefixes": []}
-        patcher = mock.patch.object(cleaner, "load_whitelist", return_value=wl)
+        patcher = mock.patch.object(engine_targets, "load_whitelist", return_value=wl)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -283,7 +285,7 @@ class RunCliOptionOneTests(unittest.TestCase):
 class CliFlagTests(unittest.TestCase):
     def setUp(self):
         self.wl = {"extensions": [".env"], "path_prefixes": []}
-        patcher = mock.patch.object(cleaner, "load_whitelist", return_value=self.wl)
+        patcher = mock.patch.object(engine_targets, "load_whitelist", return_value=self.wl)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.tmp = Path(tempfile.mkdtemp(prefix="cli_"))

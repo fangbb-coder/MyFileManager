@@ -18,6 +18,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import cleaner
+from engine import targets as engine_targets
+from engine import winapi as engine_winapi
 
 
 class _FakeVar:
@@ -80,8 +82,8 @@ class CleanSessionFlowTests(unittest.TestCase):
     def test_gui_uses_session_whitelist_and_policy(self):
         tab = _make_tab({"user_temp": True}, {"user_temp": {"size": 123}})
         with mock.patch.object(cleaner, "messagebox", _FakeMessageBox()), \
-             mock.patch.object(cleaner, "load_whitelist", return_value=self.wl), \
-             mock.patch.object(cleaner, "is_admin", return_value=False), \
+             mock.patch.object(engine_targets, "load_whitelist", return_value=self.wl), \
+             mock.patch.object(engine_winapi, "is_admin", return_value=False), \
              mock.patch.object(cleaner, "get_delete_mode", return_value="recycle"), \
              mock.patch.object(cleaner, "threading") as fake_threading, \
              mock.patch.object(cleaner, "Cleaner") as fake_cleaner:
@@ -97,9 +99,9 @@ class CleanSessionFlowTests(unittest.TestCase):
         tab = _make_tab({"dism_resetbase": True}, {"dism_resetbase": {"size": 1}})
         tab._confirm_advanced_target = lambda _t: False     # 逐项确认时点取消
         with mock.patch.object(cleaner, "messagebox", _FakeMessageBox()), \
-             mock.patch.object(cleaner, "load_whitelist", return_value=self.wl), \
-             mock.patch.object(cleaner, "is_admin", return_value=True), \
-             mock.patch.object(cleaner, "create_restore_point", return_value=True), \
+             mock.patch.object(engine_targets, "load_whitelist", return_value=self.wl), \
+             mock.patch.object(engine_winapi, "is_admin", return_value=True), \
+             mock.patch.object(engine_winapi, "create_restore_point", return_value=True), \
              mock.patch.object(cleaner, "threading") as fake_threading, \
              mock.patch.object(cleaner, "Cleaner") as fake_cleaner:
             fake_threading.Thread = _NoopThread
@@ -111,8 +113,8 @@ class CleanSessionFlowTests(unittest.TestCase):
     def test_gui_summary_cancel_never_constructs_cleaner(self):
         tab = _make_tab({"user_temp": True}, {"user_temp": {"size": 1}})
         with mock.patch.object(cleaner, "messagebox", _FakeMessageBox(summary=False)), \
-             mock.patch.object(cleaner, "load_whitelist", return_value=self.wl), \
-             mock.patch.object(cleaner, "is_admin", return_value=False), \
+             mock.patch.object(engine_targets, "load_whitelist", return_value=self.wl), \
+             mock.patch.object(engine_winapi, "is_admin", return_value=False), \
              mock.patch.object(cleaner, "get_delete_mode", return_value="recycle"), \
              mock.patch.object(cleaner, "threading") as fake_threading, \
              mock.patch.object(cleaner, "Cleaner") as fake_cleaner:
