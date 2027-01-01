@@ -4,6 +4,7 @@
 """
 
 import json
+import logging
 import os
 import tkinter as tk
 from pathlib import Path
@@ -91,20 +92,56 @@ class MainWindow:
         main = tk.Frame(self.root, bg=WC.BG)
         main.grid(row=0, column=1, sticky="nsew")
         main.columnconfigure(0, weight=1)
+
+        # 行序:0=保守模式横幅(最顶) / 1=页头 / 2=内容(伸缩) / 3=底部状态
+        next_row = 0
+        if getattr(core, "profile_conservative", lambda: False)():
+            # 保护档案缺失时必须置顶常驻:不提示就等于让用户以为还能正常清理。
+            # 诊断信息(含校验报错的条目编号)一并显示,不能只剩「未加载」一句。
+            # 「档案缺失」和「档案校验失败」要区分:后者直接给诊断首行,
+            # 完整诊断(每个出错条目)写日志,用户据此去改 machine_profile.py。
+            note = "本机保护档案未加载"
+            diagnostic = ""
+            try:
+                note = str(core.profile_note() or note).strip()
+                diagnostic = str(core.profile_diagnostic() or "").strip()
+            except Exception:
+                pass
+            if diagnostic:
+                logging.getLogger("cleaner").error("保护档案校验诊断:\n%s", diagnostic)
+            text = (f"⚠ {note}:已进入保守模式,所有删除都会被拒绝,"
+                    "高级系统操作已禁用。详见日志")
+            if diagnostic:
+                text += "\n诊断: " + diagnostic.splitlines()[0][:160]
+            banner = tk.Label(
+                main, text=text, justify="left",
+                bg=WC.CARD, fg=WC.RED, font=tokens.FONT_SMALL, anchor="w",
+                padx=tokens.MD, pady=tokens.XS,
+            )
+            banner.grid(row=0, column=0, sticky="ew", padx=tokens.XL,
+                        pady=(tokens.SM, 0))
+            next_row = 1
+
+        # 页面容器吃掉剩余高度(无横幅时就是第 1 行);
+        # 有横幅时内容整体下移一行,权重跟着挪过去
         main.rowconfigure(1, weight=1)
+        if next_row:
+            main.rowconfigure(1, weight=0)
+            main.rowconfigure(next_row + 1, weight=1)
 
         self.header = Header(main, core, *PAGE_META["overview"])
-        self.header.grid(row=0, column=0, sticky="ew", padx=(tokens.XL, tokens.XL),
-                         pady=(tokens.LG, tokens.SM))
+        self.header.grid(row=next_row, column=0, sticky="ew",
+                         padx=(tokens.XL, tokens.XL), pady=(tokens.LG, tokens.SM))
 
         self.content = tk.Frame(main, bg=WC.BG)
-        self.content.grid(row=1, column=0, sticky="nsew",
+        self.content.grid(row=next_row + 1, column=0, sticky="nsew",
                           padx=tokens.XL, pady=(0, tokens.MD))
         self.content.columnconfigure(0, weight=1)
         self.content.rowconfigure(0, weight=1)
 
         bottom = tk.Frame(main, bg=WC.BG)
-        bottom.grid(row=2, column=0, sticky="ew", padx=tokens.XL, pady=(0, tokens.MD))
+        bottom.grid(row=next_row + 2, column=0, sticky="ew", padx=tokens.XL,
+                    pady=(0, tokens.MD))
         bottom.columnconfigure(0, weight=1)
 
         self.log_drawer = LogDrawer(bottom, core, expanded=False)
@@ -213,7 +250,17 @@ class MainWindow:
         try:
             path = _config_path()
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"theme": name}, ensure_ascii=False), encoding="utf-8")
+            # 读-改-写:config.json 里还存着 delete_mode 等其它设置,不能整体覆盖
+            data = {}
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            data["theme"] = name
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
 

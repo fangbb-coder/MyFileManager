@@ -22,8 +22,8 @@ import tempfile
 import shutil
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))  # 仓库根必须在最前:直接运行本文件时也要能导入产品包
 
 import cleaner
 import machine_profile as mp

@@ -103,9 +103,9 @@ machine_profile.py
 ```
 %USERPROFILE%\WPSDrive                              企业云盘同步文件
 %USERPROFILE%\Yinxiang Biji                        有道云笔记
-%ROAMING%\Trae CN\ModularData                      AI 对话历史 database.db
+%APPDATA%\Trae CN\ModularData                      AI 对话历史 database.db
 %LOCALAPPDATA%\JianyingPro\User Data\SupplysStore 剪映素材库
-%ROAMING%\kingsoft\office6                         WPS 配置与文档自动备份
+%APPDATA%\kingsoft\office6                         WPS 配置与文档自动备份
 %USERPROFILE%\.minimax  %USERPROFILE%\.mavis       agent 运行时
 %LOCALAPPDATA%\hermes                               hermes-agent 运行时
 %LOCALAPPDATA%\Programs                             已安装的软件本体
@@ -124,6 +124,12 @@ machine_profile.py
 > **为什么需要这一栏**：保护名单按**目录**粒度声明，而真实需求常是「这个目录要保，但里面这几个文件是垃圾」。
 > 没有豁免机制时，这几个文件会被静默跳过 —— 报告里显示 0 释放，**看起来像删过，实际一个没删**。
 > 判定顺序：**扩展名保护 > 精确豁免 > 目录前缀保护**。
+
+> **变量规则**：档案里只允许写 Windows 标准变量（`%APPDATA%`、`%LOCALAPPDATA%`、`%USERPROFILE%`、
+> `%TEMP%`、`%PROGRAMFILES%`、`%PROGRAMDATA%`、`%SYSTEMDRIVE%`）。历史版本里写错的那个变量名并不是
+> Windows 真实变量，已全部改写为语义等价的 `%APPDATA%`；模块加载时会做**硬校验**，出现未知变量直接报错，不允许带病启动。
+> 万一某个合法变量在本机解析不出来（精简系统/组策略重定向），保护判定按 **fail-closed** 处理：拿掉变量后的路径尾巴
+> 一旦出现，**宁可保护不删**，绝不因为「前缀匹配不上」而误删。
 
 ### 查看档案
 
@@ -255,17 +261,18 @@ python cleaner.py --clean --drive D --level safe --yes
 python cleaner.py --clean --level local --yes
 python cleaner.py --clean --ids machine_wps_addon_pool,machine_app_cache_sweep --yes
 
+# 高级项必须显式放行(无 --allow-advanced 会被拒绝,退出码 2)
+python cleaner.py --clean --level advanced --allow-advanced --yes
+
+# 演练:只列「将删除什么」,不产生任何删除
+python cleaner.py --clean --level safe --dry-run
+python cleaner.py --clean --level safe --dry-run --json
+
+# 永久删除(不进回收站),无 --yes 时仍需交互确认
+python cleaner.py --clean --level local --policy purge --yes
+
 # 机器可读输出
 python cleaner.py --scan --json
-
-# 先看清楚要做什么，再决定是否执行（不写任何文件）
-python cleaner.py --clean --level local --dry-run
-
-# 高级项（组件存储 / 休眠 / 卷影副本）默认不执行，确需执行要显式开关
-python cleaner.py --clean --level all --yes --allow-advanced
-
-# 永久删除（默认是移入回收站，可恢复）
-python cleaner.py --clean --level safe --yes --purge
 ```
 
 | 参数 | 说明 |
@@ -273,19 +280,16 @@ python cleaner.py --clean --level safe --yes --purge
 | `--profile` | 打印规则档案：探测结果、保护名单、豁免清单 |
 | `--scan` | 只扫描不删，输出按体积排序的清单 |
 | `--clean` | 执行清理 |
-| `--dry-run` | 只列出将要执行的动作，不写任何文件、不执行任何系统命令 |
-| `--allow-advanced` | 允许执行高级项（ResetBase / 关闭休眠 / 删卷影副本，不可逆）|
-| `--recycle` / `--purge` | 删除方式：回收站（默认，可恢复）/ 永久删除 |
 | `--level` | `safe` / `local` / `caution` / `advanced` / `all` |
 | `--ids` | 指定清理项 id，逗号分隔 |
 | `--drive` | 目标磁盘（`D` / `D:` 均可），默认系统盘 |
-
-> **CLI 与 GUI 行为一致**：两边都走同一个 `prepare_session()` —— 都加载用户白名单，
-> 都默认拒绝高级项（除非显式 `--allow-advanced` 且是管理员），非系统盘都不执行系统级命令。
+| `--policy` | `recycle`（默认，移入回收站）/ `purge`（永久删除，不可恢复）；非法值退出码 2 |
+| `--allow-advanced` | 允许执行 `advanced` 档（默认拒绝）；`--yes` 不隐含此项 |
+| `--dry-run` | 只输出 `would_delete` 清单与体量，不做任何删除 |
 | `--json` | 机器可读输出 |
-| `--yes` | 免确认 |
+| `--yes` | 免确认（不隐含允许高级项） |
 
-**无头模式不强制管理员**。用户级缓存清理不需要提权；只有 `advanced` 档（WinSxS / 组件存储）需要，非管理员运行时会**明确列出被跳过的项**并提示。
+**无头模式不强制管理员**。用户级缓存清理不需要提权；`advanced` 档默认**拒绝执行**，必须显式加 `--allow-advanced`（`--yes` 不隐含此项）。非管理员执行高级项时，系统级命令项（DISM / 休眠 / 卷影 / cleanmgr）会被剔除并打印清单，文件类高级项仍会尝试，受保护或无权限的项逐个跳过。
 
 > 打包后的 exe 是 `noconsole` 的，`sys.stdout` 为 `None`。已做兜底：输出自动重定向到 `%APPDATA%\GreenCleaner\headless-<时间戳>.txt`，并弹窗给出路径。
 
@@ -314,7 +318,8 @@ python cleaner.py --scan     # 无头扫描
 
 - 实时显示 **目标磁盘使用率** 与 **可清理空间**
 - 异步扫描与清理，UI 全程不卡顿，支持中途取消
-- 清理前可勾选 **创建系统还原点** 和 **同时清空回收站**（只清目标盘）
+- 清理前可勾选 **创建系统还原点** 和 **同时清空回收站**（只清目标盘；清空前的确认弹窗若长时间无响应会超时跳过，不会卡住清理流程）
+- 删除策略可切换：**默认移入回收站（可恢复）**，只有本次运行在「设置 → 删除方式」里显式切换后才会永久删除；重启后回到回收站（不记忆为持久默认值），界面文案随策略同步变化
 - 深色 / 浅色主题切换（设置页或主题按钮，切换后保留扫描结果）
 - 侧边栏 + 页头 + 页面栈 + 可折叠日志抽屉；专业蓝主色 `#2563EB`
 - 概览页展示系统盘使用率与全部磁盘容量；设置页展示权限与保护规则统计
@@ -332,12 +337,10 @@ python cleaner.py --scan     # 无头扫描
 | 精确豁免 | 豁免优先于目录保护，避免「报告显示 0 释放」的假象 |
 | 系统还原点 | 清理前可创建还原点，高级操作前强制创建，出错可回滚 |
 | 文件白名单 | 支持按扩展名和路径前缀配置，保护重要文件不被误删 |
-| **删除方式可选** | 默认移入回收站（可恢复）；设置页可切换为永久删除，界面上任何「可恢复」的字样都由当前策略派生，不会与实际行为脱节 |
-| **单一删除入口** | 所有删除走 `delete_path()`，回收站/永久由 `DeletePolicy` 一处决定；扫描与清理用同一个「能不能删」判定，扫出来的数字就是真能删掉的 |
-| **保护规则可自证** | 启动时校验保护名单能完整展开（不再有 `%ROAMING%` 这类静默失效），规则写错会在启动时报错而不是「显示 0 释放」 |
+| 统一删除入口 | 所有清理/删除动作都走 `cleaner.delete_one` / `delete_many`（兼容包装 `delete_path` / `delete_paths`）；保护名单在入口内再校验一次，空 whitelist 也无法削弱保护 |
+| 回收站优先 | 入口默认走系统回收站 API（可恢复）；永久删除只在当次运行显式切换后生效；盘符根 / 网络共享根 / `C:\Windows`、`System32`、`Program Files` 等系统目录一律拒绝 |
 | 只读比较 | 目录比较入口零写操作 |
 | 默认内容判定 | MD5 为默认判定依据，避开「同秒同大小文件」误判 |
-| 同步安全 | 源目录不存在或扫描出错时不会执行同步删除（避免把目标目录清空）；覆盖复制先写临时文件再原子替换，失败不丢原文件 |
 
 ---
 
@@ -357,52 +360,47 @@ python cleaner.py --scan     # 无头扫描
 
 ```
 C盘清理工具/
-├── cleaner.py           # 启动入口 + 全部 Tk 界面（引擎已迁到 engine/，本文件是薄壳）
-├── engine/              # 引擎层：零 tkinter 依赖，可单独 import
-│   ├── targets.py       # CleanTarget / Level / Kind / DeletePolicy / 清理项目录表
-│   ├── scanner.py       # 白名单与保护判定 / 各 kind 扫描 / Scanner
-│   ├── cleaner.py       # delete_path（唯一删除入口）/ Cleaner
-│   ├── fs_ops.py        # 遍历 / 体积统计 / 安全删除
-│   ├── winapi.py        # 管理员 / 盘符 / 还原点 / 回收站
-│   ├── analyzer.py      # 大文件 / 目录体积 / 重复文件
-│   ├── session.py       # prepare_session（GUI 与 CLI 共用的会话准备）
-│   ├── cli.py           # 无头模式与 CLI
-│   └── disk.py, constants.py, profile.py
+├── cleaner.py           # 主程序（扫描 + 清理 + GUI + 无头 CLI）
 ├── machine_profile.py   # 规则档案（保护名单 / 本机优化项 / 缓存发现规则）
 ├── file_sync.py         # 文件夹同步 / 跨目录相同文件比对引擎
 ├── dir_compare.py       # 目录树比较 / 文本行级 diff / 二进制字节差异
-├── fm_utils.py          # 文件信息 / 哈希 / 复制（原子替换） / 忽略规则工具
+├── fm_utils.py          # 文件信息 / 哈希 / 复制 / 忽略规则工具
 ├── cleaner.spec         # PyInstaller 打包配置
 ├── ui/                  # 桌面 UI（主题 / 组件 / 页面 / 主窗口）
 │   ├── app.py           # MainWindow：侧边栏 + 页头 + 页面栈 + 日志抽屉
 │   ├── theme/           # tokens / styles / recolor
-│   ├── components/      # 按钮 / 卡片 / 侧边栏 / 页头 / 进度 / 日志抽屉 / TaskRunner
+│   ├── components/      # 按钮 / 卡片 / 侧边栏 / 页头 / 进度 / 日志抽屉 / 对话框
 │   └── pages/           # 概览 / 垃圾清理 / 大文件 / 文件夹大小 / 重复文件 / 文件夹同步 / 相同文件比对 / 设置
 ├── UI_AUDIT.md          # UI 审计记录
 ├── DESIGN.md            # 设计系统（颜色 / 字体 / 间距 / 组件规格）
 ├── CHANGES.md           # 改动记录
-├── docs/FIX_PLAN_T1.md  # 引擎层修复规范（删除策略 / 统一判定 / 会话准备）
 ├── 运行.bat              # 一键启动（Python 开发模式）
 ├── 打包.bat / build.bat  # 一键打包成 exe
 ├── app.ico              # 应用图标
 ├── tests/
-│   ├── test_all.py              # 主测试套件（72 项）
-│   ├── test_functional.py       # 功能测试（98 项）
-│   ├── test_machine_profile.py  # 规则档案 / 引擎能力（35 项）
-│   ├── test_folder_compare.py   # 同步与复制（27 项）
-│   ├── test_dir_compare.py      # 目录树比较 / 内容 diff（46 项）
-│   ├── test_sync_safety.py      # 同步安全回归（92 项）
-│   ├── test_engine_import.py    # 引擎可独立导入（16 项）
-│   ├── test_ui_components.py    # UI 组件（135 项）
-│   ├── test_ui_pages.py         # 页面层（50 项）
-│   ├── smoke_ui_pages_real_core.py  # 真引擎八页冒烟（17 项）
+│   ├── test_all.py              # 主测试套件
+│   ├── test_functional.py       # 功能测试
+│   ├── test_machine_profile.py  # 规则档案 / 引擎能力测试
+│   ├── test_folder_compare.py   # 同步与复制测试
+│   ├── test_dir_compare.py      # 目录树比较 / 内容 diff 测试
+│   ├── test_p0_fixes.py         # P0 回归(unittest):删除入口 / 变量展开 / 回收站等待
+│   ├── engine_tests/            # 纯引擎用例(无 tkinter / 无 Win32,Linux 必跑)
+│   ├── ui_tests/                # 界面逻辑用例(假 core / 假 Tk,不启 mainloop)
+│   └── static/test_single_delete_entry.py  # AST 门禁:入口外不许出现删除调用
+│   └── static/test_engine_import.py        # 无 tkinter 导入门禁 + 测试包名门禁
 │   └── test_utils.py, mocks.py
 └── dist/
     └── 文件管理大师V1.0.exe    # 打包好的单文件 exe
 ```
 
-> **引擎可单独 import**：`python -c "import sys; sys.modules['tkinter']=None; import engine"` 在无
-> tkinter 的环境下也能成功，因此引擎逻辑可以在 CI / Linux 上测试，不必先伪造 GUI。
+> 测试子目录刻意不叫 `engine/` / `ui/`(加 `_tests` 后缀):产品包同名时,
+> `python -m unittest discover -s tests` 会把测试目录插到 `sys.path` 最前,
+> 反过来遮蔽产品包。下面两种调用都受支持:
+>
+> ```powershell
+> python -m unittest discover -s tests -t .
+> python -m unittest discover -s tests
+> ```
 
 ### 重新打包
 

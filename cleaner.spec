@@ -25,9 +25,6 @@
 #                否则 exe 会退化成通用模式、丢掉全部本机规则
 #   2026-12-19  v1.0 通用版: uac_admin 改为 False(启动不再弹 UAC);
 #                高级档系统操作改为运行时按 is_admin() 判断并提示
-#   2026-12-31  修复 "Could not create temporary directory!" 双击无反应:
-#                runtime_tmpdir 固定为 '_fm_runtime'(相对工作目录,由 启动.bat 预建);
-#                不再在打包时把打包机 TEMP 路径硬编码进 exe
 # =============================================================================
 
 from PyInstaller.utils.hooks import collect_submodules, collect_data_files
@@ -70,12 +67,10 @@ hiddenimports = [
     'file_sync',                  # 文件夹同步 / 目录比较 / 跨目录相同文件比对
     'fm_utils',                   # 文件信息 / 哈希 / 复制 / 忽略规则
     'dir_compare',                # Beyond Compare 风格目录树比较 / 文本二进制内容比较
-    # ---- 引擎包(engine/) ----
-    # engine 的子模块里有函数内延迟 import(为了破循环依赖),
-    # 静态分析看不全,必须整包收集,否则打包后启动即 ImportError。
-    *collect_submodules('engine'),
     # ---- 新版 UI 包(ui.app 在 main() 内动态导入,静态分析不到) ----
     *collect_submodules('ui'),
+    # ---- 引擎层包(cleaner.py 顶层导入,静态分析可发现;显式列出便于审计) ----
+    *collect_submodules('engine'),
 ]
 
 a = Analysis(
@@ -115,17 +110,8 @@ exe = EXE(
     strip=False,
     upx=True,                   # UPX 压缩 (系统无 UPX 时 pyinstaller 自动跳过)
     upx_exclude=[],
-    # [FIX 2026-12-31] runtime_tmpdir 的取值直接决定 "Could not create temporary
-    # directory!" 是否出现,历史上两种写法都踩过坑:
-    #   · None            → bootloader 用系统 %TEMP%。该目录被安全软件重定向、
-    #                       或指向 C:\WINDOWS\Temp(普通用户只有 CREATE 权限、
-    #                       却无权在此建子目录)时会直接失败。
-    #   · os.environ[..]  → 打包机的路径被硬编码进 exe,换台机器必然无效。
-    # 现在固定为相对路径 '_fm_runtime':bootloader 按【当前工作目录】解析它,
-    # 由 启动.bat 先把该目录建好并把工作目录切到 exe 所在目录(pyinstaller 的
-    # pyi_rth_ 运行时钩子也按同目录定位)。绝对路径不可写时会退回 %TEMP%。
-    runtime_tmpdir='_fm_runtime',
-    console=False,              # GUI 模式：不显示控制台窗口
+    runtime_tmpdir=None,
+    console=False,              # noconsole
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

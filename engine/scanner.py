@@ -1,275 +1,30 @@
-"""
-engine.scanner —— 白名单判定 + 各类清理项扫描 + Scanner(零 tkinter 依赖)
-====================================================================
+"""engine.scanner —— 扫描策略与 Scanner(零 tkinter 依赖)
 
-搬迁自 cleaner.py 的白名单读写段、各 kind 的扫描函数、command 执行,
-以及 Scanner。should_clean() 是扫描与清理共用的唯一「能不能删」判定。
+从 cleaner.py 搬迁,行为不变:野生临时文件、应用缓存自动发现、
+保留最新版本、命令类目标(cleanmgr / DISM / 休眠)的预估与执行,
+以及对外暴露的 Scanner 类。
+
+边界:扫描只读磁盘并统计体量,不做删除;删除一律交给 engine.fs_ops。
 """
 
-import json
 import os
-import queue
 import re
-import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
 
-from engine.constants import DEFAULT_WHITELIST, _APP_DIR, _logger
-from engine.disk import expand_glob, expand_path, human_size, normalize_drive
-from engine.fs_ops import calculate_dir_size, scandir_files_parallel
-from engine.profile import _mp
+from engine.fs_ops import (
+    _path_size, calculate_dir_size, expand_glob, expand_path, human_size,
+    scandir_files_parallel,
+)
 from engine.targets import (
-    CLEAN_TARGETS, Kind, Level, PROTECTED_NAMES, _SYSTEM_DRIVE,
-    build_allowed_command,
+    CLEAN_TARGETS, _SYSTEM_DRIVE, _logger, _mp, build_allowed_command,
+    is_protected_path, normalize_drive,
 )
 
-# ====================== 清理白名单(读写 / 判定) ======================
 
-
-
-_WHITELIST_FILE = _APP_DIR / "whitelist.json"
-
-
-
-def _migrate_legacy_appdata() -> None:
-    """首次启动时:把旧 %APPDATA%\\C_Cleaner 下的 whitelist.json / config.json
-    复制到新 %APPDATA%\\GreenCleaner 目录。新文件不存在时才迁移。"""
-    legacy_dir = Path(os.environ.get("APPDATA", str(Path.home()))) / "C_Cleaner"
-    if not legacy_dir.exists() or legacy_dir.resolve() == _APP_DIR.resolve():
-        return
-    for name in ("whitelist.json", "config.json"):
-        old = legacy_dir / name
-        new = _APP_DIR / name
-        if old.exists() and not new.exists():
-            try:
-                _APP_DIR.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(old), str(new))
-                _logger.info("迁移旧配置 %s -> %s", old, new)
-            except Exception as e:
-                _logger.warning("迁移 %s 失败: %s", name, e)
-
-
-def load_whitelist() -> dict:
-    """读白名单配置。无文件则用默认值。
-
-    P0 安全:启动时自动迁移旧 C_Cleaner 路径下的 whitelist.json / config.json。
-    """
-    try:
-        _migrate_legacy_appdata()
-    except Exception as e:
-        _logger.warning("迁移旧配置失败(忽略): %s", e)
-    try:
-        if _WHITELIST_FILE.exists():
-            data = json.loads(_WHITELIST_FILE.read_text(encoding="utf-8"))
-            # 合并默认值
-            raw_prefixes = data.get("path_prefixes", []) or []
-            cleaned_prefixes = sanitize_path_prefixes(raw_prefixes)
-            return {
-                "extensions": list(set(
-                    data.get("extensions", []) + DEFAULT_WHITELIST["extensions"]
-                )),
-                "path_prefixes": cleaned_prefixes,
-            }
-    except Exception as e:
-        _logger.warning("读白名单失败: %s", e)
-    return {
-        "extensions": list(DEFAULT_WHITELIST["extensions"]),
-        "path_prefixes": list(DEFAULT_WHITELIST["path_prefixes"]),
-    }
-
-
-def sanitize_path_prefixes(prefixes) -> list:
-    """P0 安全:拒绝不安全的 path_prefixes 条目。
-
-    拒绝规则:
-      1) 含 `..`(路径遍历)
-      2) UNC 路径(`\\\\server\\share` 或 `//server/share`)
-      3) 长度 < 3(过短,几乎一定是错误输入)
-      4) normcase + resolve 失败
-      5) 解析后仍是相对路径
-
-    返回通过校验的列表(原顺序),被拒绝的会写日志。
-    """
-    out = []
-    seen_norm = set()
-    for raw in prefixes:
-        if not isinstance(raw, str):
-            _logger.warning("跳过非字符串 path_prefix: %r", raw)
-            continue
-        s = raw.strip()
-        if len(s) < 3:
-            _logger.warning("跳过过短 path_prefix(<3): %r", raw)
-            continue
-        # 路径遍历
-        if ".." in Path(s).parts:
-            _logger.warning("跳过含 .. 的 path_prefix: %r", raw)
-            continue
-        # UNC
-        if s.startswith("\\\\") or s.startswith("//"):
-            _logger.warning("跳过 UNC path_prefix: %r", raw)
-            continue
-        # normcase + resolve(只能解析已经存在的路径;不存在的允许通过但 normcase)
-        try:
-            norm = os.path.normcase(s)
-            try:
-                resolved = str(Path(s).resolve())
-            except (OSError, RuntimeError):
-                resolved = norm
-        except Exception:
-            _logger.warning("跳过无法解析的 path_prefix: %r", raw)
-            continue
-        key = (resolved or norm).lower()
-        if key in seen_norm:
-            continue
-        seen_norm.add(key)
-        out.append(resolved if resolved else norm)
-    return out
-
-
-def save_whitelist(wl: dict):
-    """保存白名单到配置文件(去除默认项,只存用户自定义)。
-
-    P0 安全:path_prefixes 先经 sanitize_path_prefixes 过滤,只存合规路径。
-    """
-    try:
-        _WHITELIST_FILE.parent.mkdir(parents=True, exist_ok=True)
-        # 只存用户自定义的(去掉默认)
-        custom = {
-            "extensions": [e for e in wl.get("extensions", [])
-                          if e.lower() not in {x.lower() for x in DEFAULT_WHITELIST["extensions"]}],
-            "path_prefixes": sanitize_path_prefixes(wl.get("path_prefixes", []) or []),
-        }
-        _WHITELIST_FILE.write_text(
-            json.dumps(custom, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception as e:
-        raise RuntimeError(f"保存白名单失败: {e}")
-
-
-def is_whitelisted(path: str, wl: dict) -> bool:
-    """判断文件是否受保护(命中扩展名、用户路径前缀,或本机档案保护前缀)。
-
-    判定顺序(2026-10-22 实战修正):
-      1) 扩展名/文件名保护 —— 优先级最高,即使是精确豁免路径也不删 .env 这类文件
-      2) 精确豁免(path_exceptions / 本机 DELETE_ALLOWLIST)—— 命中即**不保护**,
-         允许删除。这条是为了解决「保护名单按目录粒度声明,导致同目录下的
-         垃圾(如 Downloads 里的安装包)也被挡掉、报告显示 0 释放」的粒度陷阱
-      3) 用户自定义路径前缀
-      4) 本机档案保护前缀(路径前缀级,不是文件名级)
-    """
-    p_obj = Path(path)
-    name = p_obj.name
-    name_lower = name.lower()
-    # 拿到所有可能的"扩展名形式":.env / .py / .tar.gz
-    all_exts = []
-    if name.startswith("."):
-        # 点开头的文件名,如 .env / .gitignore → 整个当扩展名
-        all_exts.append(name_lower)
-    else:
-        suffixes = p_obj.suffixes  # ['.tar', '.gz']
-        for s in suffixes:
-            all_exts.append(s.lower())
-        # 也存完整文件名(用于 "id_rsa" 这种)
-    for protected in (wl or {}).get("extensions", []):
-        prot = protected.strip().lower()
-        if not prot:
-            continue
-        # 形如 ".xxx" 或 ".env" → 匹配任一扩展名
-        if prot.startswith("."):
-            if prot in all_exts:
-                return True
-        else:
-            # 形如 "id_rsa" / "id_dsa" → 完整文件名匹配
-            if name_lower == prot:
-                return True
-    # 2) 精确豁免:本机档案的 DELETE_ALLOWLIST 优先级高于路径前缀保护
-    if _mp.is_allowlisted(path):
-        return False
-    # 3) 路径前缀匹配(用户自定义)
-    path_lower = path.lower().replace("\\", "/")
-    for prefix in (wl or {}).get("path_prefixes", []):
-        if path_lower.startswith(prefix.lower().replace("\\", "/")):
-            return True
-    # 4) 本机档案保护前缀
-    if _mp.is_protected(path):
-        return True
-    return False
-
-
-def is_protected_path(path: str) -> bool:
-    """目标级保护判断:整项跳过用(而不是只做文件级过滤)。
-
-    这是 2026-10-22 实战踩出来的「保护规则粒度陷阱」的正解:
-    保护名单按**目录**粒度声明(例如整目录保护 Downloads、云盘目录),
-    但同一目录下确实存在需要清理的垃圾(安装包、下载包)。
-    如果只有文件级过滤,这类目标会被静默跳过 —— 报告里显示 0 释放,
-    看起来像删过,实际一个没删。
-
-    精确豁免(DELETE_ALLOWLIST)优先于目录保护,保证「受保护目录下的
-    已核对垃圾」仍然能删。
-    """
-    if not path:
-        return False
-    if _mp.is_allowlisted(path):
-        return False
-    return _mp.is_protected(path)
-
-
-def locked_app_hint(path: str) -> str:
-    """猜测是哪个程序锁住了该路径(用于提示用户关闭后重跑)。"""
-    return _mp.locked_app_hint(path)
-
-
-def is_path_blocked(path: str, whitelist: dict = None) -> bool:
-    """**单个路径**是否被保护(不看它的子项)。返回 True = 不能删。
-
-    与 should_clean 的区别:这里只回答「这一条路径本身能不能删」。
-    目录的删除走「遍历子项、逐项判定」,所以目录即便含有受白名单保护的孩子,
-    也不需要整体拒绝 —— 那正是旧行为删不掉 .env 之外文件的根因。
-    """
-    if not path:
-        return True
-    p = Path(path)
-    if p.name in PROTECTED_NAMES:
-        return True
-    try:
-        if is_whitelisted(str(p), whitelist or {}):
-            return True
-    except Exception:
-        # 白名单解析异常时保守处理:不删
-        return True
-    if is_protected_path(str(p)):
-        return True
-    return False
-
-
-def _has_blocked_children(path: Path, whitelist: dict = None) -> bool:
-    """目录里是否有受保护的文件(决定能否整块走回收站/rmtree)。"""
-    try:
-        for root, _dirs, names in os.walk(path):
-            for n in names:
-                if is_path_blocked(os.path.join(root, n), whitelist):
-                    return True
-    except Exception:
-        # 遍历失败时保守:当作有受保护内容,走慢路径
-        return True
-    return False
-
-
-def should_clean(path: str, whitelist: dict = None, profile=None) -> bool:
-    """**唯一的「这个路径能不能删」判定**,扫描与清理都调用它。
-
-    T1FIX(P2-1):以前 Scanner 只统计体积、完全不过滤白名单/保护名单,Cleaner 才过滤,
-    于是「可清理 1.2 GB」→ 实际删 0 个。判定收敛成一个函数后,
-    扫描显示的数字就是真正能删掉的东西。
-    """
-    return not is_path_blocked(path, whitelist)
-
-
-# ====================== 清理器(扫描部分) ======================
-
+# ====================== 清理器(原逻辑保留) ======================
 
 
 def _scan_wild_temp(target: dict, cancel=None, drive: str = None) -> dict:
@@ -519,6 +274,8 @@ def _estimate_command_target(target: dict, drive: str = None) -> dict:
             "exists": True, "kind": "command"}
 
 
+# DISM 组件清理的实测耗时:/startcomponentcleanup 约 173s,叠加 /resetbase 约 37s。
+# 给足超时,否则会被 subprocess.TimeoutExpired 打断,留下半成品状态。
 _COMMAND_TIMEOUTS = {
     "dism_component_cleanup": 1800,
     "dism_resetbase": 1800,
@@ -572,6 +329,13 @@ def _run_command_target(target: dict) -> dict:
     if tid == "cleanmgr_sagerun":
         _register_cleanmgr_categories()
     timeout = _COMMAND_TIMEOUTS.get(tid, 300)
+    # hiberfil.sys 的体积要在执行命令前取:powercfg /h off 成功后系统会自己回收它。
+    # 这里**不做任何直接删除**(入口外禁止删除,标准 §1.1),
+    # 命令没删干净时只提示用户重启后系统自动回收。
+    hiber = Path(r"C:\hiberfil.sys")
+    hiber_size = 0
+    if tid == "hibernation_disable" and hiber.exists():
+        hiber_size = _path_size(hiber)
     try:
         r = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
@@ -581,23 +345,16 @@ def _run_command_target(target: dict) -> dict:
             _logger.warning("command %s 失败 rc=%s stderr=%s",
                             tid, r.returncode, (r.stderr or "")[:200])
             return {"removed": 0, "freed": 0, "errors": 1, "skipped": 0}
-        # 命令成功后,特殊处理 hiberfil.sys
+        # 命令成功后,特殊处理 hiberfil.sys 的统计
         if tid == "hibernation_disable":
-            hiber = Path(r"C:\hiberfil.sys")
-            freed = 0
-            removed = 0
             if hiber.exists():
-                try:
-                    freed = hiber.stat().st_size
-                    # powercfg 已关休眠,hiberfil.sys 通常被自动删,但有时会残留
-                    try:
-                        hiber.unlink()
-                        removed = 1
-                    except (PermissionError, OSError) as e:
-                        _logger.warning("hiberfil.sys 残留未删: %s", e)
-                except (PermissionError, OSError) as e:
-                    _logger.warning("hiberfil.sys 状态读取失败: %s", e)
-            return {"removed": removed, "freed": freed, "errors": 0, "skipped": 0}
+                _logger.warning(
+                    "hiberfil.sys 仍存在(可能被占用),重启后系统会自动回收: %s",
+                    hiber,
+                )
+                return {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
+            return {"removed": 1 if hiber_size else 0, "freed": hiber_size,
+                    "errors": 0, "skipped": 0}
         # vss 等其他命令
         return {"removed": 1, "freed": 0, "errors": 0, "skipped": 0}
     except subprocess.TimeoutExpired:

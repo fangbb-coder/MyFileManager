@@ -11,18 +11,10 @@ import time
 from datetime import datetime
 from typing import Dict, List, Optional, Set, Tuple, Any
 from fm_utils import (
-    get_file_info, get_file_hash, copy_file, delete_file, delete_directory,
+    get_file_info, get_file_hash, copy_file,
     should_ignore_file, format_timestamp, parse_ignore_patterns,
     compare_files
 )
-
-# 文件系统时间戳的精度差异：FAT/exFAT 只存 2 秒粒度的修改时间，网络盘
-# （SMB）也有几十毫秒的取整。小于这个阈值的差视为「同一个版本」，
-# 否则每次同步都会把同一批文件来回重写一遍。
-MTIME_TOLERANCE = 2.0
-
-# 双向同步发现两边都改过时，冲突副本的后缀
-CONFLICT_SUFFIX = ".conflict"
 
 
 class SyncEngine:
@@ -39,14 +31,14 @@ class SyncEngine:
         self._processed_files = 0
         self._sync_log: List[str] = []
         self._current_file = ""
+        self._scan_errors: List[Dict[str, str]] = []   # 上次扫描失败项(含原因)
+        self._failures: List[Dict[str, str]] = []      # 上次执行的失败操作(复制/更新/删除)
         self._log_file_handle: Optional[Any] = None
         self._log_file_path = ""  # 不额外写 log.txt，日志统一由主程序日志系统处理
         self._progress_callback: Optional[callable] = None
         self._log_callback: Optional[callable] = None
         self._delete_callback: Optional[callable] = None
         self._shutdown = False
-        # 本次同步累计的失败条数；调用方据此判断「完成」还是「有失败项」
-        self.error_count = 0
     
     def set_progress_callback(self, callback: callable) -> None:
         """设置进度回调函数"""
@@ -74,7 +66,12 @@ class SyncEngine:
         self._delete_callback = callback
 
     def _delete_path(self, path: str, is_dir: bool) -> bool:
-        """删除文件或空目录；外部回调可将路径移入回收站。"""
+        """删除文件或空目录;外部回调可覆盖删除方式。
+
+        没有回调时走引擎的统一删除入口 cleaner.delete_path —— 默认把目标
+        移入回收站(可恢复),永久删除只能在设置里显式开启,保护名单在入口内
+        强制校验。这里不做 os.remove 兜底,避免绕过删除策略。
+        """
         if self._delete_callback is not None:
             try:
                 return bool(self._delete_callback(path, is_dir))
@@ -82,27 +79,23 @@ class SyncEngine:
                 self._log_message(f"删除失败: {path}: {exc}", "error")
                 return False
         try:
-            if is_dir:
-                os.rmdir(path)
-            elif os.path.isfile(path):
-                os.remove(path)
-            else:
-                return False
-            return True
-        except OSError as exc:
-            self._log_message(f"删除失败: {path}: {exc}", "warning")
+            from cleaner import delete_path
+            result = delete_path(path)
+            if not result.get("ok"):
+                self._log_message(
+                    f"删除未成功: {path}: {result.get('reason') or '未知原因'}",
+                    "warning",
+                )
+            return bool(result.get("ok"))
+        except Exception as exc:
+            self._log_message(f"删除失败: {path}: {exc}", "error")
             return False
     
     def stop(self) -> None:
-        """停止同步任务
-
-        顺序很关键：_shutdown 一置位，_log_message 就直接 return，
-        「同步任务已停止」这条日志会永远丢失，用户只看到界面停在半路。
-        所以先记日志，再关开关。
-        """
-        self._log_message("同步任务已停止")
+        """停止同步任务"""
         self._shutdown = True
         self._stop_requested = True
+        self._log_message("同步任务已停止")
         if self._log_file_handle is not None:
             try:
                 self._log_file_handle.close()
@@ -152,8 +145,6 @@ class SyncEngine:
         """
         if self._shutdown:
             return
-        if log_type == "error":
-            self.error_count += 1
             
         try:
             safe_message = str(message).encode('utf-8', errors='ignore').decode('utf-8')
@@ -195,99 +186,58 @@ class SyncEngine:
             time.sleep(0.5)
         
         return not self._stop_requested
-
-    # ---------- 目录校验与扫描 ----------
-
-    def _validate_sync_roots(self, source_dir: str, dest_dir: str, label_a: str = "源目录", label_b: str = "目标目录") -> bool:
-        """同步前强制校验两侧目录。
-
-        这里必须 fail-fast：同步后面的流程会「目标里有、源里没有 → 删除」。
-        源目录一旦拼错（U 盘拔了、网络盘没映射、用户手滑少一级），
-        源扫描结果为空，整个目标目录会被当成「多余文件」清空。
-        """
-        ok = True
-        for label, path in ((label_a, source_dir), (label_b, dest_dir)):
-            if not path:
-                self._log_message(f"{label}未指定，同步已中止", "error")
-                ok = False
-                continue
-            if not os.path.isdir(path):
-                self._log_message(f"{label}不存在或不是目录，同步已中止: {path}", "error")
-                ok = False
-                continue
-            try:
-                os.listdir(path)  # 目录存在 != 可读，权限不足要在动手前发现
-            except OSError as exc:
-                self._log_message(f"{label}无法读取，同步已中止: {path}: {exc}", "error")
-                ok = False
-        if ok:
-            try:
-                same = os.path.samefile(source_dir, dest_dir)
-            except (OSError, ValueError):
-                same = os.path.normcase(os.path.abspath(source_dir)) == os.path.normcase(os.path.abspath(dest_dir))
-            if same:
-                self._log_message("源目录与目标目录是同一个目录，同步已中止", "error")
-                ok = False
-        return ok
-
-    def _ensure_dest_dirs(self, dest_dir: str, rel_paths: List[str]) -> None:
-        """按需创建目标子目录，保证空目录也能同步过去。
-
-        只建不删：删除路径另有 sync_delete 且只在无错误时执行。
-        """
-        made: Set[str] = set()
-        for rel_path in rel_paths:
-            rel_dir = os.path.dirname(rel_path)
-            if not rel_dir or rel_dir in made:
-                continue
-            target = os.path.join(dest_dir, rel_dir)
-            if os.path.isdir(target):
-                made.add(rel_dir)
-                continue
-            try:
-                os.makedirs(target, exist_ok=True)
-                made.add(rel_dir)
-            except OSError as exc:
-                self._log_message(f"创建目标子目录失败: {target}: {exc}", "error")
     
-    def _scan_files(self, root_dir: str, ignore_patterns: Optional[List[str]] = None,
-                    compute_hash: bool = False) -> Tuple[Dict[str, Dict[str, Any]], int]:
-        """
-        扫描目录中的所有文件
+    def _record_failure(self, rel_path: str, op: str, reason: str) -> None:
+        """记录一次失败的同步操作:写 error 日志 + 计入失败清单。
 
-        Returns:
-            (files_info, error_count)
-            error_count > 0 表示有文件没能读到（权限不足、被独占、扫描中断），
-            此时源清单可能是不完整的 —— 调用方绝不能用它做「多余文件」判定。
+        复制/更新失败不能静默 —— 否则界面上会显示「同步完成」而文件其实没过去。
+        """
+        self._failures.append({"path": rel_path, "op": op, "reason": reason})
+        self._log_message(f"{op}失败: {rel_path}({reason})", "error")
+
+    def _finish_report(self, operations: int, done_text: str) -> bool:
+        """收尾:有失败项就如实汇报并返回 False,让界面显示「失败」而不是「完成」。"""
+        self._current_file = ""
+        self._processed_files = self._total_files
+        self._notify_progress()
+        if self._failures:
+            shown = "、".join(item["path"] for item in self._failures[:5])
+            more = f" 等 {len(self._failures)} 项" if len(self._failures) > 5 else ""
+            self._log_message(
+                f"{done_text}但有 {len(self._failures)} 项失败(成功 {operations} 项):"
+                f"{shown}{more}",
+                "error",
+            )
+            return False
+        self._log_message(f"{done_text}执行操作数: {operations}")
+        return True
+
+    def _scan_files(self, root_dir: str, ignore_patterns: Optional[List[str]] = None,
+                    compute_hash: bool = False) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, str]]]:
+        """扫描目录中的所有文件。
+
+        返回 (files_info, errors):
+          errors 非空表示「有文件/目录没读到」,此时调用方**不得**执行
+          同步删除 —— 否则会把「读不到」误判成「源端没有」,删掉目标端的好文件。
 
         Args:
             root_dir: 根目录路径
             ignore_patterns: 忽略模式列表
             compute_hash: 是否计算文件哈希值
         """
-        files_info: Dict[str, Dict[str, Any]] = {}
-        errors = 0
+        files_info = {}
+        errors: List[Dict[str, str]] = []
 
-        if not root_dir:
-            self._log_message("扫描目录为空，跳过", "error")
-            return files_info, 1
+        if not os.path.exists(root_dir):
+            return files_info, errors
 
-        if not os.path.isdir(root_dir):
-            # 目录不存在会得到空清单；如果被当成真清单用于删除，
-            # 目标目录就会被整盘清空，所以这里必须记一条错误交给调用方判断。
-            self._log_message(f"目录不存在或不是目录，扫描结果不可用: {root_dir}", "error")
-            return files_info, 1
+        def _on_walk_error(exc):
+            errors.append({
+                "path": getattr(exc, "filename", None) or root_dir,
+                "reason": str(exc),
+            })
 
-        skipped_dirs: List[str] = []
-
-        def _on_error(exc):
-            nonlocal errors
-            errors += 1
-            name = getattr(exc, "filename", "") or ""
-            skipped_dirs.append(name)
-            self._log_message(f"无法读取目录，扫描结果不完整: {name}: {exc}", "warning")
-
-        for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_on_error):
+        for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_on_walk_error):
             # 过滤掉应该忽略的文件
             for filename in filenames:
                 file_path = os.path.join(dirpath, filename)
@@ -295,13 +245,10 @@ class SyncEngine:
                     # 计算相对路径作为键
                     rel_path = os.path.relpath(file_path, root_dir)
                     file_info = get_file_info(file_path, compute_hash=compute_hash)
-                    if file_info:
+                    if file_info:  # 取不到信息(被占用/无权限)时记录错误,交由调用方决定
                         files_info[rel_path] = file_info
                     else:
-                        # 旧版静默丢弃：读不到的源文件在差异里「不存在」，
-                        # sync_delete 就会把目标侧同名文件当多余文件删掉。
-                        errors += 1
-                        self._log_message(f"无法读取文件，已计入扫描错误: {file_path}", "warning")
+                        errors.append({"path": file_path, "reason": "无法获取文件信息"})
             
             # 过滤掉应该忽略的目录
             dirnames[:] = [d for d in dirnames 
@@ -309,8 +256,8 @@ class SyncEngine:
             
             # 检查是否需要停止
             if self._stop_requested:
-                return files_info, errors + 1
-
+                return {}, errors
+        
         return files_info, errors
     
     def _scan_directories(self, root_dir: str, ignore_patterns: Optional[List[str]] = None) -> Set[str]:
@@ -326,17 +273,13 @@ class SyncEngine:
         """
         dirs_set: Set[str] = set()
         
-        if not root_dir or not os.path.isdir(root_dir):
+        if not os.path.exists(root_dir):
             return dirs_set
         
         # 添加根目录本身
         dirs_set.add('.')
-
-        def _on_error(exc):
-            # 目录读不到的子树会「消失」，用来做删除判定时会误删
-            self._log_message(f"无法读取目录（目录清单不完整）: {getattr(exc, 'filename', '')}: {exc}", "warning")
         
-        for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_on_error):
+        for dirpath, dirnames, filenames in os.walk(root_dir):
             # 过滤掉应该忽略的目录
             dirnames[:] = [d for d in dirnames 
                           if not should_ignore_file(os.path.join(dirpath, d), ignore_patterns)]
@@ -352,42 +295,7 @@ class SyncEngine:
                 return set()
         
         return dirs_set
-
-    @staticmethod
-    def _mtime_equal(mtime_a: float, mtime_b: float, tolerance: float = MTIME_TOLERANCE) -> bool:
-        """时间差在容忍范围内视为同一版本（FAT 2 秒粒度、网络盘取整）。"""
-        try:
-            return abs(float(mtime_a) - float(mtime_b)) < tolerance
-        except (TypeError, ValueError):
-            return False
-
-    def _is_newer(self, mtime_new: float, mtime_old: float, tolerance: float = MTIME_TOLERANCE) -> bool:
-        """明确更新才算更新；容忍范围内的差不算更新，避免来回覆盖。"""
-        try:
-            return float(mtime_new) - float(mtime_old) >= tolerance
-        except (TypeError, ValueError):
-            return False
-
-    @staticmethod
-    def _conflict_path(dest_path: str) -> str:
-        """为同名冲突生成不覆盖已有文件的副本路径。"""
-        base, ext = os.path.splitext(dest_path)
-        candidate = f"{base}{CONFLICT_SUFFIX}{ext}"
-        index = 1
-        while os.path.exists(candidate):
-            candidate = f"{base}{CONFLICT_SUFFIX}.{index}{ext}"
-            index += 1
-        return candidate
-
-    def _write_conflict_copy(self, source_path: str, dest_path: str) -> Optional[str]:
-        """把被覆盖的一侧内容另存为 .conflict 副本，返回副本路径。"""
-        conflict_path = self._conflict_path(dest_path)
-        if copy_file(source_path, conflict_path, overwrite=False):
-            self._log_message(f"已生成冲突副本: {conflict_path}", "warning")
-            return conflict_path
-        self._log_message(f"生成冲突副本失败，已放弃覆盖原文件: {dest_path}", "error")
-        return None
-
+    
     def sync_one_way(self, source_dir: str, dest_dir: str, sync_delete: bool = False, ignore_patterns: Optional[List[str]] = None) -> bool:
         """
         单向同步
@@ -399,7 +307,7 @@ class SyncEngine:
             ignore_patterns: 忽略模式列表
         
         Returns:
-            bool: 同步是否成功（有失败项时仍会做完其余文件，但返回 False）
+            bool: 同步是否成功
         """
         try:
             self._stop_requested = False
@@ -407,17 +315,20 @@ class SyncEngine:
             self._current_progress = 0
             self._processed_files = 0
             self._sync_log = []
-            self.error_count = 0
-            
+            self._scan_errors = []
+            self._failures = []
+
+            # 源目录必须存在且是目录:否则「源端 0 个文件」会被当成
+            # 「目标端全部多余」,sync_delete 会把目标目录清空(数据丢失)。
+            if not os.path.isdir(source_dir):
+                self._log_message(f"源目录不存在或不可访问,已中止同步: {source_dir}", "error")
+                return False
+
             self._log_message(f"开始同步: {source_dir} -> {dest_dir}")
             
             # 解析忽略模式
             if isinstance(ignore_patterns, str):
                 ignore_patterns = parse_ignore_patterns(ignore_patterns)
-
-            # 第一步永远先校验目录，别等扫描完才发现源目录是空的
-            if not self._validate_sync_roots(source_dir, dest_dir):
-                return False
             
             # 扫描源目录和目标目录
             self._log_message("正在扫描源目录...")
@@ -435,14 +346,14 @@ class SyncEngine:
             dest_files, dest_errors = self._scan_files(dest_dir, ignore_patterns)
             if self._stop_requested:
                 return False
+            self._scan_errors = list(source_errors) + list(dest_errors)
             
             # 计算总文件数（包括源文件处理和删除操作）
             delete_count = sum(1 for rel_path in dest_files if rel_path not in source_files)
-            self._total_files = len(source_files) + (delete_count if sync_delete else 0)
+            self._total_files = len(source_files) + delete_count
             
             # 执行同步
             operations = 0
-            failures = 0
             
             # 1. 复制或更新文件
             for rel_path, source_info in source_files.items():
@@ -458,102 +369,84 @@ class SyncEngine:
                     if copy_file(source_info['path'], dest_path):
                         operations += 1
                     else:
-                        failures += 1
-                        self._log_message(f"复制失败，已跳过该文件: {rel_path}", "error")
+                        self._record_failure(rel_path, "复制", "写入目标失败(被占用或无权限)")
                 else:
                     # 文件存在，检查是否需要更新
                     dest_info = dest_files[rel_path]
-                    if (self._is_newer(source_info['mtime'], dest_info['mtime'])
-                            or source_info['size'] != dest_info['size']):
+                    if source_info['mtime'] > dest_info['mtime'] or source_info['size'] != dest_info['size']:
                         self._log_message(f"更新文件: {rel_path}")
                         self._current_file = rel_path
                         if copy_file(source_info['path'], dest_path, overwrite=True):
                             operations += 1
                         else:
-                            failures += 1
-                            self._log_message(f"更新失败，已跳过该文件: {rel_path}", "error")
+                            self._record_failure(rel_path, "更新", "覆盖失败(旧文件已保留)")
                 
                 self._processed_files += 1
                 self._notify_progress()
-
-            # 1.5 空目录：目标缺的子目录补出来（否则空目录永远同步不过去）
-            self._ensure_dest_dirs(dest_dir, list(source_files.keys()))
             
             # 2. 同步删除（如果启用）- 删除多余的文件和文件夹
-            if sync_delete:
-                # 扫描有错误时源清单不完整，「目标有、源没有」可能是假象，
-                # 这时一律不删：删除不可逆，宁可这轮少删也不能删错。
-                if source_errors or dest_errors:
-                    self._log_message(
-                        f"扫描发现 {source_errors + dest_errors} 处读取错误，源清单可能不完整，"
-                        f"本轮跳过同步删除（仅报告差异，不删任何文件）", "error")
-                    for rel_path in sorted(dest_files):
-                        if rel_path not in source_files:
-                            self._log_message(f"  [仅目标存在] {rel_path}", "warning")
-                else:
-                    # 扫描源目录和目标目录的目录结构
-                    source_dirs = self._scan_directories(source_dir, ignore_patterns)
-                    dest_dirs = self._scan_directories(dest_dir, ignore_patterns)
+            if sync_delete and self._scan_errors:
+                # 扫描不完整时「源端没有」可能只是「没读到」,绝不能据此删除目标
+                self._log_message(
+                    f"扫描有 {len(self._scan_errors)} 处失败(被占用/无权限),"
+                    f"为安全起见本次跳过同步删除",
+                    "warning",
+                )
+                for err in self._scan_errors[:5]:
+                    self._log_message(f"  未读到: {err['path']}: {err['reason']}", "warning")
+            elif sync_delete:
+                # 扫描源目录和目标目录的目录结构
+                source_dirs = self._scan_directories(source_dir, ignore_patterns)
+                dest_dirs = self._scan_directories(dest_dir, ignore_patterns)
+                
+                # 删除多余的文件
+                for rel_path, dest_info in dest_files.items():
+                    if not self._check_pause_stop():
+                        return False
                     
-                    # 删除多余的文件
-                    for rel_path, dest_info in dest_files.items():
-                        if not self._check_pause_stop():
-                            return False
-                        
-                        if rel_path not in source_files:
-                            dest_path = dest_info['path']
-                            if os.path.isfile(dest_path):
-                                self._log_message(f"删除文件: {rel_path}")
-                                self._current_file = rel_path
-                                if self._delete_path(dest_path, False):
-                                    operations += 1
-                                else:
-                                    failures += 1
-                        
-                        self._processed_files += 1
-                        self._notify_progress()
-                    
-                    # 删除多余的文件夹（从深到浅删除，避免删除父目录时子目录已不存在）
-                    dirs_to_delete = []
-                    for rel_dir in dest_dirs:
-                        if rel_dir not in source_dirs:
-                            # 跳过根目录
-                            if rel_dir == '.':
-                                continue
-                            dest_dir_path = os.path.join(dest_dir, rel_dir)
-                            if os.path.exists(dest_dir_path) and os.path.isdir(dest_dir_path):
-                                dirs_to_delete.append((rel_dir, dest_dir_path))
-                    
-                    # 按路径深度排序，从深到浅删除
-                    dirs_to_delete.sort(key=lambda x: x[0].count(os.sep), reverse=True)
-                    for rel_dir, dest_dir_path in dirs_to_delete:
-                        if not self._check_pause_stop():
-                            return False
-                        if os.path.exists(dest_dir_path):
-                            # 忽略文件、未扫描到的新文件或删除失败的子项都会让目录非空。
-                            # 此时保留目录，绝不能递归清空。
-                            try:
-                                if os.listdir(dest_dir_path):
-                                    self._log_message(f"保留非空文件夹: {rel_dir}")
-                                    continue
-                            except OSError as exc:
-                                self._log_message(f"无法检查文件夹，已保留: {rel_dir}: {exc}", "warning")
-                                continue
-                            self._log_message(f"删除文件夹: {rel_dir}")
-                            self._current_file = rel_dir
-                            if self._delete_path(dest_dir_path, True):
+                    if rel_path not in source_files:
+                        dest_path = dest_info['path']
+                        if os.path.isfile(dest_path):
+                            self._log_message(f"删除文件: {rel_path}")
+                            self._current_file = rel_path
+                            if self._delete_path(dest_path, False):
                                 operations += 1
-                            else:
-                                failures += 1
+                    
+                    self._processed_files += 1
+                    self._notify_progress()
+                
+                # 删除多余的文件夹（从深到浅删除，避免删除父目录时子目录已不存在）
+                dirs_to_delete = []
+                for rel_dir in dest_dirs:
+                    if rel_dir not in source_dirs:
+                        # 跳过根目录
+                        if rel_dir == '.':
+                            continue
+                        dest_dir_path = os.path.join(dest_dir, rel_dir)
+                        if os.path.exists(dest_dir_path) and os.path.isdir(dest_dir_path):
+                            dirs_to_delete.append((rel_dir, dest_dir_path))
+                
+                # 按路径深度排序，从深到浅删除
+                dirs_to_delete.sort(key=lambda x: x[0].count(os.sep), reverse=True)
+                for rel_dir, dest_dir_path in dirs_to_delete:
+                    if not self._check_pause_stop():
+                        return False
+                    if os.path.exists(dest_dir_path):
+                        # 忽略文件、未扫描到的新文件或删除失败的子项都会让目录非空。
+                        # 此时保留目录，绝不能递归清空。
+                        try:
+                            if os.listdir(dest_dir_path):
+                                self._log_message(f"保留非空文件夹: {rel_dir}")
+                                continue
+                        except OSError as exc:
+                            self._log_message(f"无法检查文件夹，已保留: {rel_dir}: {exc}", "warning")
+                            continue
+                        self._log_message(f"删除文件夹: {rel_dir}")
+                        self._current_file = rel_dir
+                        if self._delete_path(dest_dir_path, True):
+                            operations += 1
             
-            self._current_file = ""
-            self._processed_files = self._total_files
-            self._notify_progress()
-            if failures:
-                self._log_message(f"同步完成，但有 {failures} 项失败。执行操作数: {operations}", "error")
-                return False
-            self._log_message(f"同步完成。执行操作数: {operations}")
-            return True
+            return self._finish_report(operations, "同步完成。")
             
         except Exception as e:
             self._log_message(f"同步过程中发生错误: {str(e)}", "error")
@@ -561,12 +454,12 @@ class SyncEngine:
     
     def sync_two_way(self, dir_a: str, dir_b: str, sync_delete: bool = False, ignore_patterns: Optional[List[str]] = None) -> bool:
         """
-        双向同步
+        双向同步（优化版本）
         
         Args:
             dir_a: 目录A
             dir_b: 目录B
-            sync_delete: 是否同步删除（双向模式下只报告差异，不删除）
+            sync_delete: 是否同步删除
             ignore_patterns: 忽略模式列表
         
         Returns:
@@ -578,16 +471,22 @@ class SyncEngine:
             self._current_progress = 0
             self._processed_files = 0
             self._sync_log = []
-            self.error_count = 0
-            
+            self._scan_errors = []
+            self._failures = []
+
+            for side, path in (("A", dir_a), ("B", dir_b)):
+                if not os.path.isdir(path):
+                    self._log_message(
+                        f"目录{side}不存在或不可访问,已中止双向同步: {path}",
+                        "error",
+                    )
+                    return False
+
             self._log_message(f"开始双向同步: {dir_a} ↔ {dir_b}")
             
             # 解析忽略模式
             if isinstance(ignore_patterns, str):
                 ignore_patterns = parse_ignore_patterns(ignore_patterns)
-
-            if not self._validate_sync_roots(dir_a, dir_b, "目录A", "目录B"):
-                return False
             
             # 扫描两个目录
             self._log_message("正在扫描目录A...")
@@ -605,21 +504,13 @@ class SyncEngine:
             files_b, errors_b = self._scan_files(dir_b, ignore_patterns)
             if self._stop_requested:
                 return False
-
-            if errors_a or errors_b:
-                # 双向同步会互相复制，清单不完整就会把「没读到」当成「那边没有」，
-                # 从而复制出一堆半截状态。这里直接停手，让用户处理权限问题。
-                self._log_message(
-                    f"扫描发现 {errors_a + errors_b} 处读取错误，清单不完整，双向同步已中止"
-                    f"（未做任何复制或删除）", "error")
-                return False
+            self._scan_errors = list(errors_a) + list(errors_b)
             
             # 计算总文件数
             self._total_files = len(files_a) + len(files_b)
             
             # 执行双向同步
             operations = 0
-            failures = 0
             conflicts = []
             
             # 1. A → B 的同步
@@ -635,38 +526,26 @@ class SyncEngine:
                     if copy_file(info_a['path'], dest_path):
                         operations += 1
                     else:
-                        failures += 1
-                        self._log_message(f"复制失败，已跳过该文件: {rel_path}", "error")
+                        self._record_failure(f"A→B: {rel_path}", "复制", "写入目标失败(被占用或无权限)")
                 else:
-                    # 两边都有：时间戳在容忍范围内视为同一版本
+                    # 两边都有，检查是否需要更新
                     info_b = files_b[rel_path]
-                    if self._mtime_equal(info_a['mtime'], info_b['mtime']):
-                        if info_a['size'] != info_b['size']:
-                            # 时间相同但大小不同：无法判断哪边是对的，
-                            # 静默挑一边覆盖就会丢失另一边的版本。
-                            # 这里不覆盖任何一侧，只把冲突记下来并留证据副本。
-                            conflicts.append(rel_path)
-                            self._log_message(
-                                f"冲突（时间相同但大小不同，两侧均保持原样）: {rel_path}", "warning")
-                            self._write_conflict_copy(
-                                info_b['path'], os.path.join(dir_b, rel_path))
-                            failures += 1
-                    elif self._is_newer(info_a['mtime'], info_b['mtime']):
-                        # A明确更新：把B的旧版留成冲突副本再覆盖，
-                        # 万一「更新」判错了，用户还能找回被覆盖的内容。
+                    if info_a['mtime'] > info_b['mtime']:
+                        # A较新，复制到B
                         dest_path = os.path.join(dir_b, rel_path)
                         self._log_message(f"更新: {rel_path}")
                         self._current_file = f"A→B: {rel_path}"
-                        backup = self._write_conflict_copy(info_b['path'], dest_path)
-                        if backup is None and os.path.exists(dest_path):
-                            failures += 1
-                            self._log_message(f"旧版备份失败，未覆盖: {rel_path}", "error")
-                        elif copy_file(info_a['path'], dest_path, overwrite=True):
+                        if copy_file(info_a['path'], dest_path, overwrite=True):
                             operations += 1
                         else:
-                            failures += 1
-                            self._log_message(f"更新失败，已跳过该文件: {rel_path}", "error")
-                    # 否则 B 较新，留到 B→A 阶段处理
+                            self._record_failure(f"A→B: {rel_path}", "更新", "覆盖失败(旧文件已保留)")
+                    elif info_b['mtime'] > info_a['mtime']:
+                        # B较新，需要在B→A同步时处理
+                        pass
+                    elif info_a['size'] != info_b['size']:
+                        # 时间相同但大小不同，记录冲突
+                        conflicts.append(rel_path)
+                        self._log_message(f"警告：文件冲突（时间相同但大小不同）: {rel_path}", "warning")
                 
                 self._processed_files += 1
                 self._notify_progress()
@@ -684,35 +563,32 @@ class SyncEngine:
                     if copy_file(info_b['path'], dest_path):
                         operations += 1
                     else:
-                        failures += 1
-                        self._log_message(f"复制失败，已跳过该文件: {rel_path}", "error")
+                        self._record_failure(f"B→A: {rel_path}", "复制", "写入目标失败(被占用或无权限)")
                 else:
                     # 两边都有，检查是否需要更新
                     info_a = files_a[rel_path]
-                    if self._is_newer(info_b['mtime'], info_a['mtime']):
+                    if info_b['mtime'] > info_a['mtime']:
                         # B较新，复制到A
                         dest_path = os.path.join(dir_a, rel_path)
                         self._log_message(f"更新: {rel_path}")
                         self._current_file = f"B→A: {rel_path}"
-                        backup = self._write_conflict_copy(info_a['path'], dest_path)
-                        if backup is None and os.path.exists(dest_path):
-                            failures += 1
-                            self._log_message(f"旧版备份失败，未覆盖: {rel_path}", "error")
-                        elif copy_file(info_b['path'], dest_path, overwrite=True):
+                        if copy_file(info_b['path'], dest_path, overwrite=True):
                             operations += 1
                         else:
-                            failures += 1
-                            self._log_message(f"更新失败，已跳过该文件: {rel_path}", "error")
+                            self._record_failure(f"B→A: {rel_path}", "更新", "覆盖失败(旧文件已保留)")
                 
                 self._processed_files += 1
                 self._notify_progress()
-
-            # 2.5 空目录：两侧互相补齐，避免只同步了文件而丢掉目录结构
-            self._ensure_dest_dirs(dir_b, list(files_a.keys()))
-            self._ensure_dest_dirs(dir_a, list(files_b.keys()))
             
             # 3. 同步删除（如果启用）- 优化后的安全策略
-            if sync_delete:
+            if sync_delete and self._scan_errors:
+                # 扫描不完整时不做任何「多余文件」判定(标准 §2.3)
+                self._log_message(
+                    f"扫描有 {len(self._scan_errors)} 处失败(被占用/无权限),"
+                    f"为安全起见本次跳过差异判定与同步删除",
+                    "warning",
+                )
+            elif sync_delete:
                 # 找出只在一个目录中存在的文件
                 only_in_a = set(rel_path for rel_path in files_a if rel_path not in files_b)
                 only_in_b = set(rel_path for rel_path in files_b if rel_path not in files_a)
@@ -737,20 +613,13 @@ class SyncEngine:
             
             # 4. 报告冲突
             if conflicts:
-                self._log_message(f"发现 {len(conflicts)} 个文件冲突（已保留冲突副本）", "warning")
+                self._log_message(f"发现 {len(conflicts)} 个文件冲突", "warning")
                 for conflict in conflicts[:10]:
                     self._log_message(f"冲突文件: {conflict}", "warning")
                 if len(conflicts) > 10:
                     self._log_message(f"... 还有{len(conflicts) - 10}个冲突文件", "warning")
             
-            self._current_file = ""
-            self._processed_files = self._total_files
-            self._notify_progress()
-            if failures:
-                self._log_message(f"双向同步结束，有 {failures} 项失败。共执行 {operations} 个操作", "error")
-                return False
-            self._log_message(f"双向同步完成。共执行 {operations} 个操作")
-            return True
+            return self._finish_report(operations, "双向同步完成。")
             
         except Exception as e:
             self._log_message(f"双向同步过程中发生错误: {str(e)}", "error")
@@ -762,13 +631,9 @@ class SyncEngine:
         不计算哈希，仅做 os.stat，用于 find_same_files 的第一遍筛选。
         """
         result: Dict[int, List[str]] = {}
-        if not root_dir or not os.path.isdir(root_dir):
+        if not os.path.exists(root_dir):
             return result
-
-        def _on_error(exc):
-            self._log_message(f"无法读取目录（候选清单不完整）: {getattr(exc, 'filename', '')}: {exc}", "warning")
-
-        for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_on_error):
+        for dirpath, dirnames, filenames in os.walk(root_dir):
             for filename in filenames:
                 file_path = os.path.join(dirpath, filename)
                 if should_ignore_file(file_path, ignore_patterns):
@@ -842,17 +707,13 @@ class SyncEngine:
                             compute_hash: bool = False) -> List[Tuple[str, str, str, str]]:
         """按相对路径比较两个目录，返回路径、状态及两侧完整路径。
 
-        compute_hash=True 时按 MD5 判定（不看修改时间）；默认按「大小 + 修改时间」。
-
-        ⚠ 已知边界：默认模式会漏判「同一毫秒内写出的同大小文件」（实测两个 3 字节
-        文件 mtime 完全相等却内容不同，被判为「相同」）。需要准确判定时请传
-        compute_hash=True —— 界面上的「按内容(MD5,准)」开关就是干这个的。
+        compare_hash=True 时，对大小与修改时间都一致的文件再比 MD5，
+        避免「同大小但内容不同」被判成相同。文件较多时明显变慢。
         """
         if isinstance(ignore_patterns, str):
             ignore_patterns = parse_ignore_patterns(ignore_patterns)
         self._stop_requested = False
         self._pause_requested = False
-        self.error_count = 0
         files_a, _errors_a = self._scan_files(dir_a, ignore_patterns, compute_hash=compute_hash)
         if self._stop_requested:
             return []
@@ -906,7 +767,6 @@ class SyncEngine:
             self._processed_files = 0
             self._total_files = 0  # 重置以避免上一次任务的脏值
             self._sync_log = []
-            self.error_count = 0
             
             self._log_message(f"========== 开始查找相同文件 ==========")
             self._log_message(f"比对目录: {dir_a} <-> {dir_b}")
@@ -1033,7 +893,7 @@ class SyncEngine:
                 
                 if filter_count > 10:
                     self._log_message(f"  [过滤] ... 还有 {filter_count - 10} 个重复项被过滤")
-                     
+                    
                 final_files = filtered_files
                 self._log_message(f"[步骤4/4] 重复项过滤完成！最终相同文件数: {len(final_files)} (过滤了 {filter_count} 个重复项)")
                 
@@ -1098,12 +958,11 @@ class SyncEngine:
             self._current_progress = 0
             self._processed_files = 0
             self._sync_log = []
-            self.error_count = 0
             
             self._log_message(f"开始计算文件夹大小: {root_dir}")
             
-            if not root_dir or not os.path.isdir(root_dir):
-                self._log_message(f"目录不存在或不是目录: {root_dir}", "error")
+            if not os.path.exists(root_dir):
+                self._log_message(f"目录不存在: {root_dir}", "error")
                 return []
             
             # 解析忽略模式
@@ -1111,21 +970,16 @@ class SyncEngine:
                 ignore_patterns = parse_ignore_patterns(ignore_patterns)
             
             folder_sizes = []
-            skipped = 0
-
-            def _on_error(exc):
-                nonlocal skipped
-                skipped += 1
-                self._log_message(f"无法读取目录，已跳过: {getattr(exc, 'filename', '')}: {exc}", "warning")
             
             # 遍历所有子文件夹
-            for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_on_error):
+            for dirpath, dirnames, filenames in os.walk(root_dir):
                 if self._stop_requested:
                     self._log_message("操作已停止")
                     return []
                 
                 # 检查是否暂停
                 while self._pause_requested and not self._stop_requested:
+                    import time
                     time.sleep(0.5)
                 
                 if self._stop_requested:
@@ -1148,20 +1002,12 @@ class SyncEngine:
                         file_size = os.path.getsize(file_path)
                         folder_size += file_size
                         file_count += 1
-                    except OSError:
-                        # 单个文件读不到只跳过它本身：旧版只吞 FileNotFound/Permission
-                        # 两种异常，其它 OSError（如条目在遍历中被删、路径过长）
-                        # 会冒泡到外层，把整个统计结果直接清空成 []。
-                        skipped += 1
+                    except (FileNotFoundError, PermissionError):
+                        pass
                 
-                # 获取文件夹信息：这里单独兜底，一个目录 stat 失败不该让整次统计归零
+                # 获取文件夹信息
                 folder_name = os.path.basename(dirpath)
-                try:
-                    folder_modified_time = os.path.getmtime(dirpath)
-                except OSError as exc:
-                    skipped += 1
-                    self._log_message(f"无法获取文件夹修改时间，已跳过该目录: {dirpath}: {exc}", "warning")
-                    continue
+                folder_modified_time = os.path.getmtime(dirpath)
                 
                 # 添加到结果列表
                 folder_sizes.append({
@@ -1178,10 +1024,7 @@ class SyncEngine:
             # 按文件夹大小排序（从大到小）
             folder_sizes.sort(key=lambda x: x["size"], reverse=True)
             
-            if skipped:
-                self._log_message(f"计算完成，共找到 {len(folder_sizes)} 个文件夹（跳过 {skipped} 项无法读取）", "warning")
-            else:
-                self._log_message(f"计算完成，共找到 {len(folder_sizes)} 个文件夹")
+            self._log_message(f"计算完成，共找到 {len(folder_sizes)} 个文件夹")
             return folder_sizes
             
         except Exception as e:

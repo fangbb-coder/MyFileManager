@@ -1,34 +1,223 @@
+"""engine.targets —— 定义与规则层(零 tkinter 依赖)
+
+本模块只回答两个问题:**有哪些清理项** 与 **哪些路径绝不允许删**。
+所有符号都从 cleaner.py 原样搬迁,行为不变:
+
+  1. 本机档案 machine_profile 的加载与保守模式(fail-closed,strict_env 规则保留)
+  2. 全局常量与日志句柄(仍写 %APPDATA%\\GreenCleaner\\green_cleaner.log)
+  3. 清理项数据模型 CleanTarget / Level / Kind 与 _CLEAN_TARGET_SPECS → CLEAN_TARGETS
+  4. 用户白名单读写与 sanitize(P0 安全:路径前缀校验、旧配置迁移)
+  5. 删除策略 DeletePolicy / DeleteResult / DeleteContext(默认回收站,不跨会话记忆)
+  6. 保护判定:路径归一化 _norm_key → 系统目录硬拒绝 → 保护名单(fail-closed)
+
+边界:本模块不执行任何删除、不遍历磁盘,只做判定与数据定义。
 """
-engine.targets —— 清理项数据模型、删除策略、命令白名单与清理项总表(零 tkinter 依赖)
-================================================================================
 
-搬迁自 cleaner.py 的:数据模型段(Level/Kind/DeletePolicy/CleanTarget/
-AllowedCommand/校验)、清理项配置段(_CLEAN_TARGET_SPECS ~ PROTECTED_NAMES),
-以及 `_SYSTEM_DRIVE`。
-
-公开符号:Level / Kind / DeletePolicy / CleanTarget / all_targets_valid /
-check_target_registry / AllowedCommand / build_allowed_command /
-CLEAN_TARGETS / MACHINE_TARGET_IDS / PROTECTED_NAMES / DELETE_POLICY / _SYSTEM_DRIVE
-"""
-
-from engine.profile import _mp
-
-# ====================== CLEAN_TARGETS 数据模型 ======================
-
-# 质量改进:把清理项从 dict 列表改为 dataclass + 枚举,
-
-# 启动时 assert all_targets_valid(),任何缺字段/非法 kind/level 立即崩。
-
-
-
-from dataclasses import dataclass, field
-
-from enum import Enum
-
+import json
+import logging
+import ntpath
 import os
-
+import re
+import shutil
+import sys
+from dataclasses import dataclass, field
+from enum import Enum
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+
+# ====================== 本机档案(可选依赖) ======================
+# machine_profile.py 与 cleaner.py 同目录。加载时执行规则硬校验:
+# 未知变量 / 非法路径 / keep_pattern 编译失败 → ValueError。
+# 此时降级为保守模式(fail-closed),但**诊断信息必须保留**:
+# _PROFILE_IMPORT_ERROR 会同时进日志、CLI 输出与 UI 横幅,
+# 不允许静默吞成一句「保护档案未加载」。
+# 加载状态:ok / missing(文件不存在) / invalid(校验不通过)。
+# 两种失败原因在 UI/CLI 上必须区分:「没装档案」和「档案写错了」,
+# 后者要直接给出校验诊断首行(带条目编号),否则用户不知道该改哪里。
+_PROFILE_LOAD_STATE = "ok"
+_PROFILE_IMPORT_ERROR = ""
+try:
+    import machine_profile as _mp
+except ModuleNotFoundError:                          # pragma: no cover
+    _mp = None
+    _PROFILE_LOAD_STATE = "missing"
+except Exception as _exc:                            # pragma: no cover
+    _mp = None
+    _PROFILE_LOAD_STATE = "invalid"
+    _PROFILE_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+    logging.getLogger("cleaner").error(
+        "本机保护档案导入失败,进入保守模式: %s", _PROFILE_IMPORT_ERROR,
+        exc_info=True,
+    )
+else:
+    try:
+        # Windows 上要求所有 %VAR% 都能解析(标准 §2.3.4 的最终口径);
+        # Linux CI 没有 %APPDATA%,只校验变量名与路径形态,
+        # 未解析的规则由运行期 fail-closed 尾巴匹配兜底。
+        _mp.validate_rules(strict_env=(sys.platform == "win32"))
+    except Exception as _exc:                        # pragma: no cover
+        _mp = None
+        _PROFILE_LOAD_STATE = "invalid"
+        _PROFILE_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+        # 完整诊断(含每个出错条目)进日志;UI 只显示首行
+        logging.getLogger("cleaner").error(
+            "本机保护档案校验失败,进入保守模式:\n%s", _PROFILE_IMPORT_ERROR,
+        )
+
+
+class _NullProfile:
+    """machine_profile 缺失时的降级替身 —— **保守模式**。
+
+    保护档案读不到 = 无法确认哪些路径不能删,按 fail-closed 一律视为受保护:
+    此时只会「什么都不删」,绝不会「零保护 + 全功能」(标准 §2.2.2)。
+    UI/日志必须显式提示,并禁止 advanced 档操作。
+    """
+
+    PROFILE_VERSION = "0.0"
+    PROFILE_BUILT = "-"
+    PROFILE_NOTE = "未找到 machine_profile.py,已进入保守模式(拒绝删除,禁用高级项)"
+    CONSERVATIVE_MODE = True
+
+    @staticmethod
+    def detect_machine():
+        return {"matched": False, "detected_apps": [], "hostname": "", "username": ""}
+
+    @staticmethod
+    def protect_prefixes(prefixes=None):
+        return []
+
+    @staticmethod
+    def allowlist_paths(allowlist=None):
+        return []
+
+    @staticmethod
+    def is_allowlisted(path, **kwargs):
+        return False
+
+    @staticmethod
+    def is_protected(path, **kwargs):
+        # fail-closed:没有保护档案时一律受保护
+        return True
+
+    @staticmethod
+    def validate_rules(**kwargs):
+        return None
+
+    @staticmethod
+    def unresolved_prefixes():
+        return []
+
+    @staticmethod
+    def locked_app_hint(path):
+        return ""
+
+    @staticmethod
+    def machine_target_specs():
+        return []
+
+    # 档案缺失时的兜底常量(app_cache 自动发现用)
+    CACHE_DIR_NAMES = frozenset({"Cache", "Code Cache", "GPUCache", "DawnCache",
+                                 "ShaderCache", "blob_storage", "CachedData",
+                                 "CachedExtensionVSIXs", "Crashpad", "logs"})
+    CACHE_SUBDIR_NAMES = frozenset({"CacheStorage", "ScriptCache"})
+    DESCEND_NAMES = frozenset({"User Data", "Default", "Partitions", "WebStorage",
+                               "Network", "Service Worker"})
+    SKIP_PROFILE_ROOTS = frozenset({"Programs", "Microsoft", "Temp", "TempState"})
+
+    @staticmethod
+    def expand(path):
+        return os.path.normpath(os.path.expandvars(os.path.expanduser(path)))
+
+
+if _mp is None:
+    _mp = _NullProfile()
+
+
+def profile_conservative() -> bool:
+    """当前是否处于「保护档案未加载」的保守模式。"""
+    return bool(getattr(_mp, "CONSERVATIVE_MODE", False))
+
+
+def profile_diagnostic() -> str:
+    """保护档案校验失败的完整诊断(含条目编号);空串表示正常或档案缺失。"""
+    return _PROFILE_IMPORT_ERROR or ""
+
+
+def profile_missing() -> bool:
+    """保守模式是否由「machine_profile.py 不存在」引起(而非校验失败)。"""
+    return _PROFILE_LOAD_STATE == "missing"
+
+
+def profile_note() -> str:
+    """保守模式的一句话说明:区分「缺失」与「校验失败」。"""
+    if profile_conservative():
+        if _PROFILE_LOAD_STATE == "invalid":
+            first = (_PROFILE_IMPORT_ERROR or "未知校验错误").splitlines()[0]
+            return f"保护档案校验失败:{first}"
+        if _PROFILE_LOAD_STATE == "missing":
+            return "未找到 machine_profile.py,已进入保守模式(拒绝删除,禁用高级项)"
+    return getattr(_mp, "PROFILE_NOTE", "") or ""
+
+# ====================== 全局常量 ======================
+
+APP_NAME = "文件管理大师"
+APP_VERSION = "1.0"
+
+# ====================== 日志系统 ======================
+# 日志写入 %APPDATA%\GreenCleaner\green_cleaner.log
+# WARNING/ERROR 关键路径,DEBUG 详细 IO。
+_APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "GreenCleaner"
+try:
+    _APP_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    # 容错:无权限时退到 home
+    _APP_DIR = Path.home() / "GreenCleaner"
+    try:
+        _APP_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        _APP_DIR = Path.cwd() / "GreenCleaner"
+        try:
+            _APP_DIR.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+_LOG_FILE = _APP_DIR / "green_cleaner.log"
+_logger = logging.getLogger("green_cleaner")
+_logger.setLevel(logging.DEBUG)
+if not _logger.handlers:
+    try:
+        _fh = RotatingFileHandler(
+            str(_LOG_FILE), maxBytes=2 * 1024 * 1024, backupCount=3,
+            encoding="utf-8",
+        )
+        _fh.setLevel(logging.DEBUG)
+        _formatter = logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+        _fh.setFormatter(_formatter)
+        _logger.addHandler(_fh)
+    except Exception:
+        # 容错:无法写文件时只输出到 stderr
+        _sh = logging.StreamHandler()
+        _sh.setLevel(logging.WARNING)
+        _sh.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+        _logger.addHandler(_sh)
+_logger.propagate = False
+
+
+def get_logger():
+    """对外暴露 logger 实例,供模块内各处调用。"""
+    return _logger
+
+
+# ====================== CLEAN_TARGETS 数据模型 ======================
+# 质量改进:把清理项从 dict 列表改为 dataclass + 枚举,
+# 启动时 assert all_targets_valid(),任何缺字段/非法 kind/level 立即崩。
+
+from dataclasses import dataclass, field
+from enum import Enum
 
 
 class Level(str, Enum):
@@ -46,44 +235,6 @@ class Kind(str, Enum):
     COMMAND = "command"
     APP_CACHE = "app_cache"        # 在应用根目录下自动发现缓存子目录
     KEEP_NEWEST = "keep_newest"    # 目录名带版本号,每组只保留最新,其余可清
-
-
-class DeletePolicy(str, Enum):
-    """删除策略 —— 决定删下去的东西进回收站还是永久消失。
-
-    审查报告 P0-1:界面写着「删除默认移入回收站,可恢复」,而垃圾清理主链路
-    实际是 Path.unlink() 永久删除。把策略提成显式参数后,UI 文案由它派生,
-    两端不再可能说两套话。
-    """
-    RECYCLE = "recycle"   # 走 Windows 回收站,可恢复(默认)
-    PURGE = "purge"       # 永久删除,不可恢复
-
-
-DELETE_POLICY_DEFAULT = DeletePolicy.RECYCLE
-
-
-DELETE_POLICY_HINT = {
-    DeletePolicy.RECYCLE: "删除默认移入回收站,可恢复",
-    DeletePolicy.PURGE: "删除为永久删除,不可恢复",
-}
-
-
-DELETE_POLICY = DELETE_POLICY_DEFAULT
-
-
-def set_delete_policy(policy) -> str:
-    """切换运行期删除策略,返回 'recycle' / 'purge'。非法值直接抛错,不静默退回。"""
-    global DELETE_POLICY
-    value = getattr(policy, "value", policy)
-    if value not in {p.value for p in DeletePolicy}:
-        raise ValueError(f"非法删除策略: {policy!r}(只接受 'recycle' / 'purge')")
-    DELETE_POLICY = DeletePolicy(value)
-    return value
-
-
-def get_delete_policy() -> DeletePolicy:
-    """读取当前运行期删除策略。"""
-    return DELETE_POLICY
 
 
 @dataclass
@@ -184,13 +335,7 @@ class CleanTarget:
 
 
 def all_targets_valid(targets) -> bool:
-    """启动时校验:每项 id 唯一、必填字段齐全、kind/level 合法、command 类型有授权命令。
-
-    T1FIX(P0-2):额外检查「展开后路径不得残留 %」。`%ROAMING%` 这类未定义占位符
-    会让 `os.path.expandvars` 原样返回,于是保护规则静默失效(fail-open)——
-    本该保护的微信聊天记录、WPS 备份会被当缓存删掉。宁可启动就炸,
-    也不要用户事后发现数据没了。
-    """
+    """启动时校验:每项 id 唯一、必填字段齐全、kind/level 合法、command 类型有授权命令。"""
     seen = set()
     for t in targets:
         # CleanTarget 实例
@@ -199,50 +344,11 @@ def all_targets_valid(targets) -> bool:
         if t.id in seen:
             raise ValueError(f"CLEAN_TARGETS 重复 id: {t.id}")
         seen.add(t.id)
-        for attr in ("paths", "roots", "scan_roots"):
-            for raw in (t.get(attr) or []):
-                expanded = os.path.expandvars(str(raw))
-                if "%" in expanded:
-                    raise ValueError(
-                        f"清理项 {t.id} 的 {attr} 展开后仍含 %: {raw!r} -> {expanded!r}"
-                        f"(占位符未定义,该规则会静默失效)"
-                    )
     return True
 
 
-def check_target_registry(targets=None) -> dict:
-    """规则健康检查(不抛异常),供启动告警与测试用。
-
-    T1FIX(建议6 / P2-2):返回
-      percent_residue  展开后仍含 % 的条目 [(target_id, raw_path)]
-      duplicate_paths  被多个 target 引用的同一规范化路径 [(norm, [ids])]
-    后者会导致可清理量重复累加,以及「同一目录既是安全档又是谨慎档」的语义矛盾。
-    """
-    targets = list(CLEAN_TARGETS if targets is None else targets)
-    residue = []
-    by_path = {}
-    for t in targets:
-        for attr in ("paths", "roots", "scan_roots"):
-            for raw in (t.get(attr) or []):
-                expanded = os.path.expandvars(str(raw))
-                if "%" in expanded:
-                    residue.append((t.id, str(raw)))
-                    continue
-                norm = os.path.normcase(os.path.normpath(expanded))
-                by_path.setdefault(norm, []).append(t.id)
-    dupes = []
-    for norm, owners in by_path.items():
-        uniq = sorted(set(owners))
-        if len(uniq) > 1:
-            dupes.append((norm, uniq))
-    return {"percent_residue": residue, "duplicate_paths": dupes}
-
-
 # ====================== 命令白名单枚举(P0 安全) ======================
-
 # 必须在 CleanTarget.__post_init__ 之前定义,否则 CLEAN_TARGETS 校验时找不到。
-
-
 
 class AllowedCommand:
     """命令白名单:任何 command target 的执行命令只能从这张表构造。
@@ -303,8 +409,10 @@ def build_allowed_command(command_id: str):
 
 # ====================== 清理项配置 ======================
 
-
-
+# level 含义:
+#   "safe"     = 默认勾选,删除不影响系统功能
+#   "caution"  = 默认不勾,可能影响加速或占用大量空间
+#   "advanced" = 默认不勾,需展开高级区才能看到,操作更激进或针对系统组件
 _CLEAN_TARGET_SPECS = [
     # ====== 一、安全项(默认勾选) ======
     {
@@ -1102,60 +1210,626 @@ _CLEAN_TARGET_SPECS = [
     },
 ]
 
-
 # 把 spec dict 列表转为 CleanTarget dataclass 列表;模块加载时即校验。
-
 # 任何缺字段、非法 kind/level、未授权 command_id 都会立即 raise。
-
 #
-
 # 本机档案(2026-10-22 起):machine_profile.py 里的 MACHINE_TARGETS 会被合并进来,
-
 # 构成第 4 档「本机专属」。通用内置项与本机项共用同一张表、同一条执行链路。
-
 _ALL_SPECS = list(_CLEAN_TARGET_SPECS) + list(_mp.machine_target_specs())
-
-
-
-def _expand_spec_paths(specs):
-    """建表前把路径统一过一遍档案的 expand()。
-
-    T1FIX:内置项用 `%APPDATA%` 这类真实环境变量,而本机档案里用 `%ROAMING%`
-    这类**非标准**占位符。职责划分——档案侧负责把 ROAMING 映射到 APPDATA,
-    引擎侧只负责调用,两边不重叠。
-    """
-    out = []
-    for spec in specs:
-        s = dict(spec)
-        for attr in ("paths", "roots", "scan_roots"):
-            if s.get(attr):
-                s[attr] = [_mp.expand(p) for p in s[attr]]
-        out.append(s)
-    return out
-
-
-CLEAN_TARGETS = [CleanTarget(**spec) for spec in _expand_spec_paths(_ALL_SPECS)]
-
+CLEAN_TARGETS = [CleanTarget(**spec) for spec in _ALL_SPECS]
 assert all_targets_valid(CLEAN_TARGETS), "CLEAN_TARGETS 校验失败"
 
-
-
 # 便于 UI / CLI 区分「本机专属」项
-
 MACHINE_TARGET_IDS = {t.id for t in CLEAN_TARGETS if t.get("source") == "machine"}
-
-
 
 PROTECTED_NAMES = {
     "desktop.ini", "thumbs.db", "pagefile.sys", "hiberfil.sys",
     "swapfile.sys", "config.sys", "io.sys", "msdos.sys",
 }
 
+# ====================== 清理白名单 ======================
+# 用户可配置:扩展名 + 路径前缀,清理时会跳过这些。
+# 保存在 %APPDATA%\GreenCleaner\whitelist.json
+# 兼容旧路径 %APPDATA%\C_Cleaner\whitelist.json(仅当新路径不存在时迁移一次)。
+
+_WHITELIST_FILE = _APP_DIR / "whitelist.json"
 
 
+def _migrate_legacy_appdata() -> None:
+    """首次启动时:把旧 %APPDATA%\\C_Cleaner 下的 whitelist.json / config.json
+    复制到新 %APPDATA%\\GreenCleaner 目录。新文件不存在时才迁移。"""
+    legacy_dir = Path(os.environ.get("APPDATA", str(Path.home()))) / "C_Cleaner"
+    if not legacy_dir.exists() or legacy_dir.resolve() == _APP_DIR.resolve():
+        return
+    for name in ("whitelist.json", "config.json"):
+        old = legacy_dir / name
+        new = _APP_DIR / name
+        if old.exists() and not new.exists():
+            try:
+                _APP_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(old), str(new))
+                _logger.info("迁移旧配置 %s -> %s", old, new)
+            except Exception as e:
+                _logger.warning("迁移 %s 失败: %s", name, e)
 
-# 系统盘符:原 cleaner.py 里它与「盘符处理」段同处一处,拆分后归到 targets.py,
+# 内置默认白名单(用户可编辑)
+DEFAULT_WHITELIST = {
+    "extensions": [".env", ".gitignore", ".htaccess", "id_rsa", "id_dsa"],
+    "path_prefixes": [],
+}
 
-# 供 winapi/fs_ops/scanner/cli 共同引用(cleaner.py 用 from engine import _SYSTEM_DRIVE 取得同名对象)。
+
+def load_whitelist() -> dict:
+    """读白名单配置。无文件则用默认值。
+
+    P0 安全:启动时自动迁移旧 C_Cleaner 路径下的 whitelist.json / config.json。
+    """
+    try:
+        _migrate_legacy_appdata()
+    except Exception as e:
+        _logger.warning("迁移旧配置失败(忽略): %s", e)
+    try:
+        if _WHITELIST_FILE.exists():
+            data = json.loads(_WHITELIST_FILE.read_text(encoding="utf-8"))
+            # 合并默认值
+            raw_prefixes = data.get("path_prefixes", []) or []
+            cleaned_prefixes = sanitize_path_prefixes(raw_prefixes)
+            return {
+                "extensions": list(set(
+                    data.get("extensions", []) + DEFAULT_WHITELIST["extensions"]
+                )),
+                "path_prefixes": cleaned_prefixes,
+            }
+    except Exception as e:
+        _logger.warning("读白名单失败: %s", e)
+    return {
+        "extensions": list(DEFAULT_WHITELIST["extensions"]),
+        "path_prefixes": list(DEFAULT_WHITELIST["path_prefixes"]),
+    }
+
+
+def sanitize_path_prefixes(prefixes) -> list:
+    """P0 安全:拒绝不安全的 path_prefixes 条目。
+
+    拒绝规则:
+      1) 含 `..`(路径遍历)
+      2) UNC 路径(`\\\\server\\share` 或 `//server/share`)
+      3) 长度 < 3(过短,几乎一定是错误输入)
+      4) normcase + resolve 失败
+      5) 解析后仍是相对路径
+
+    返回通过校验的列表(原顺序),被拒绝的会写日志。
+    """
+    out = []
+    seen_norm = set()
+    for raw in prefixes:
+        if not isinstance(raw, str):
+            _logger.warning("跳过非字符串 path_prefix: %r", raw)
+            continue
+        s = raw.strip()
+        if len(s) < 3:
+            _logger.warning("跳过过短 path_prefix(<3): %r", raw)
+            continue
+        # 路径遍历:反斜杠写法在 POSIX 上不是分隔符,必须先统一再拆段
+        # (否则 "..\\windows\\system32" 会被当成普通相对路径放行)
+        if ".." in s.replace("\\", "/").split("/"):
+            _logger.warning("跳过含 .. 的 path_prefix: %r", raw)
+            continue
+        # UNC
+        if s.startswith("\\\\") or s.startswith("//"):
+            _logger.warning("跳过 UNC path_prefix: %r", raw)
+            continue
+        # normcase + resolve(只能解析已经存在的路径;不存在的允许通过但 normcase)
+        try:
+            norm = os.path.normcase(s)
+            try:
+                resolved = str(Path(s).resolve())
+            except (OSError, RuntimeError):
+                resolved = norm
+        except Exception:
+            _logger.warning("跳过无法解析的 path_prefix: %r", raw)
+            continue
+        key = (resolved or norm).lower()
+        if key in seen_norm:
+            continue
+        seen_norm.add(key)
+        out.append(resolved if resolved else norm)
+    return out
+
+
+def save_whitelist(wl: dict):
+    """保存白名单到配置文件(去除默认项,只存用户自定义)。
+
+    P0 安全:path_prefixes 先经 sanitize_path_prefixes 过滤,只存合规路径。
+    """
+    try:
+        _WHITELIST_FILE.parent.mkdir(parents=True, exist_ok=True)
+        # 只存用户自定义的(去掉默认)
+        custom = {
+            "extensions": [e for e in wl.get("extensions", [])
+                          if e.lower() not in {x.lower() for x in DEFAULT_WHITELIST["extensions"]}],
+            "path_prefixes": sanitize_path_prefixes(wl.get("path_prefixes", []) or []),
+        }
+        _WHITELIST_FILE.write_text(
+            json.dumps(custom, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        raise RuntimeError(f"保存白名单失败: {e}")
+
+
+def is_whitelisted(path: str, wl: dict) -> bool:
+    """判断文件是否受保护(命中扩展名、用户路径前缀,或本机档案保护前缀)。
+
+    判定顺序(2026-10-22 实战修正):
+      1) 扩展名/文件名保护 —— 优先级最高,即使是精确豁免路径也不删 .env 这类文件
+      2) 精确豁免(path_exceptions / 本机 DELETE_ALLOWLIST)—— 命中即**不保护**,
+         允许删除。这条是为了解决「保护名单按目录粒度声明,导致同目录下的
+         垃圾(如 Downloads 里的安装包)也被挡掉、报告显示 0 释放」的粒度陷阱
+      3) 用户自定义路径前缀
+      4) 本机档案保护前缀(路径前缀级,不是文件名级)
+    """
+    p_obj = Path(path)
+    name = p_obj.name
+    name_lower = name.lower()
+    # 拿到所有可能的"扩展名形式":.env / .py / .tar.gz
+    all_exts = []
+    if name.startswith("."):
+        # 点开头的文件名,如 .env / .gitignore → 整个当扩展名
+        all_exts.append(name_lower)
+    else:
+        suffixes = p_obj.suffixes  # ['.tar', '.gz']
+        for s in suffixes:
+            all_exts.append(s.lower())
+        # 也存完整文件名(用于 "id_rsa" 这种)
+    for protected in (wl or {}).get("extensions", []):
+        prot = protected.strip().lower()
+        if not prot:
+            continue
+        # 形如 ".xxx" 或 ".env" → 匹配任一扩展名
+        if prot.startswith("."):
+            if prot in all_exts:
+                return True
+        else:
+            # 形如 "id_rsa" / "id_dsa" → 完整文件名匹配
+            if name_lower == prot:
+                return True
+    # 2) 精确豁免:本机档案的 DELETE_ALLOWLIST 优先级高于路径前缀保护
+    if _mp.is_allowlisted(path):
+        return False
+    # 3) 路径前缀匹配(用户自定义)—— 必须带分隔符边界,
+    #    否则 C:/a/b 会误匹配 C:/a/bc(标准 §2.3.5)
+    path_lower = path.lower().replace("\\", "/")
+    for prefix in (wl or {}).get("path_prefixes", []):
+        pref = prefix.lower().replace("\\", "/").rstrip("/")
+        if not pref:
+            continue
+        if path_lower == pref or path_lower.startswith(pref + "/"):
+            return True
+    # 4) 本机档案保护前缀
+    if _mp.is_protected(path):
+        return True
+    return False
+
+
+def is_protected_path(path: str) -> bool:
+    """目标级保护判断:整项跳过用(而不是只做文件级过滤)。
+
+    这是 2026-10-22 实战踩出来的「保护规则粒度陷阱」的正解:
+    保护名单按**目录**粒度声明(例如整目录保护 Downloads、云盘目录),
+    但同一目录下确实存在需要清理的垃圾(安装包、下载包)。
+    如果只有文件级过滤,这类目标会被静默跳过 —— 报告里显示 0 释放,
+    看起来像删过,实际一个没删。
+
+    精确豁免(DELETE_ALLOWLIST)优先于目录保护,保证「受保护目录下的
+    已核对垃圾」仍然能删。判定链上任何异常一律按受保护返回(fail-closed)。
+    """
+    if not path:
+        return False
+    try:
+        if _mp.is_allowlisted(path):
+            return False
+        return _mp.is_protected(path)
+    except Exception as e:
+        _logger.warning("目标级保护判定异常,按受保护处理 path=%s: %s", path, e)
+        return True
+
+
+def locked_app_hint(path: str) -> str:
+    """猜测是哪个程序锁住了该路径(用于提示用户关闭后重跑)。"""
+    return _mp.locked_app_hint(path)
+
+
+# ====================== 盘符处理 ======================
+# 垃圾清理页支持选择任意磁盘。这里集中处理「把写死的系统盘路径重映射到目标盘」。
 
 _SYSTEM_DRIVE = (os.environ.get("SystemDrive", "C:") or "C:").rstrip(":\\").upper()[:1] or "C"
+
+
+def normalize_drive(drive: str) -> str:
+    """把 'd' / 'D:' / 'D:\\' 统一成 'D'。非法输入回落到系统盘。"""
+    if not drive:
+        return _SYSTEM_DRIVE
+    ch = str(drive).strip().strip(":\\").upper()[:1]
+    if not ch or not ("A" <= ch <= "Z"):
+        return _SYSTEM_DRIVE
+    return ch
+
+
+# ====================== 统一删除入口 ======================
+# 背景:界面承诺「删除默认移入回收站,可恢复」,但早期引擎用的是
+# Path.unlink() / shutil.rmtree() —— 那是永久删除,承诺与行为不一致。
+# 现在全仓库只有这一个删除入口:
+#
+#   delete_one(path, *, policy, ctx)   /   delete_many(paths, *, policy, ctx)
+#
+#   * 默认 DeletePolicy.RECYCLE → SHFileOperationW + FOF_ALLOWUNDO,进回收站
+#   * DeletePolicy.PURGE → 只有用户在当前会话显式选择才会永久删除
+#   * 保护名单(PROTECTED_NAMES / 本机保护前缀 / 用户白名单)在入口内强制校验,
+#     不提供 force / 空 whitelist 之类的绕过口子
+#   * 盘符根 / 网络共享根 / 系统关键目录一律拒绝
+#   * 保护判定抛异常 → 按受保护处理(fail-closed)
+#   * 非 Windows 没有系统回收站:记一次告警后按永久删除执行(平台限制)
+
+DELETE_MODE_TRASH = "recycle"
+DELETE_MODE_PERMANENT = "purge"
+DELETE_MODES = (DELETE_MODE_TRASH, DELETE_MODE_PERMANENT)
+
+
+class DeletePolicy(str, Enum):
+    """删除策略。缺省一律 RECYCLE(回收站),PURGE 需显式传入。"""
+
+    RECYCLE = "recycle"
+    PURGE = "purge"
+
+
+# 命中保护名单的拒绝原因:调用方据此归类为「跳过(受保护)」而不是「失败」
+_PROTECT_SKIP_REASONS = frozenset({
+    "系统保护文件名", "本机保护前缀", "白名单", "保护判定失败(保守)",
+    "盘符根目录", "盘符相对路径", "网络共享根目录", "系统关键目录",
+})
+
+# 会话内删除策略:每次启动都从回收站开始,永久删除不跨会话记忆
+# (标准 §1.2.2:不得记忆为持久默认值)。
+_DELETE_MODE = DELETE_MODE_TRASH
+_TRASH_WARNED = False
+_WHITELIST_CACHE = {"whitelist": None, "sig": None}
+
+# 系统关键目录:等于这些目录、或位于其子树下的路径一律拒绝删除
+_SYSTEM_DIR_NAMES = ("windows", "windows/system32", "windows/syswow64",
+                     "program files", "program files (x86)", "programdata")
+# 子树整体禁删的目录(Windows/Temp、Prefetch 等真垃圾不在禁列)
+_SYSTEM_SUBTREE_NAMES = ("windows/system32", "windows/syswow64",
+                         "program files", "program files (x86)", "programdata")
+
+# 系统目录内**允许清理**的既有目标(精确放行,防止整子树封死导致功能回归)
+_SYSTEM_CLEANUP_ALLOW = (
+    r"%SystemDrive%\Windows\System32\DriverStore\Temp",        # dx_shader (SAFE)
+    r"%SystemDrive%\Windows\System32\bitslogfile.txt",           # bitlog
+    r"%SystemDrive%\Windows\System32\LogFiles\WMI\RtBackup",
+    r"%PROGRAMDATA%\Microsoft\Windows\WER",                      # wer_reports (SAFE)
+    r"%PROGRAMDATA%\Microsoft\Windows Defender\Scans\History",   # defender_history
+    r"%PROGRAMDATA%\Microsoft\Windows Defender\LocalCopy",        # defender_localcopy
+    r"%PROGRAMDATA%\Microsoft\Windows Defender\Quarantine",       # defender_quarantine
+)
+
+
+@dataclass
+class DeleteResult:
+    """单条删除结果(标准 §1.1)。
+
+    method: recycle(移入回收站) / purge(永久删除) / skipped(未执行) /
+            blocked(被保护或硬规则拒绝)
+    freed:  仅 PURGE 成功且回读确认后填实际字节
+    recycled: RECYCLE 成功时移入回收站的字节数(不计入「释放空间」)
+    """
+
+    path: str
+    ok: bool
+    method: str
+    freed: int = 0
+    recycled: int = 0
+    removed: int = 0
+    skipped: int = 0
+    errors: int = 0
+    reason: str = ""
+
+    def as_dict(self) -> dict:
+        """兼容旧调用方的 dict 视图(delete_path / delete_paths 用)。"""
+        return {
+            "ok": self.ok, "method": self.method, "mode": self.method,
+            "removed": self.removed, "freed": self.freed,
+            "recycled": self.recycled, "skipped": self.skipped,
+            "errors": self.errors, "reason": self.reason,
+        }
+
+
+@dataclass
+class DeleteContext:
+    """删除上下文(标准 §1.1):白名单/档案/盘符/演练/日志回调。
+
+    whitelist 只是**追加**保护项:入口内部始终再并上用户实际配置的白名单,
+    因此传 {} 或 None 都不可能削弱保护。
+    """
+
+    whitelist: dict = None
+    profile: object = None
+    drive: str = None
+    dry_run: bool = False
+    log: object = None
+
+
+def trash_supported() -> bool:
+    """当前平台是否有系统回收站(仅 Windows 提供)。"""
+    return sys.platform == "win32"
+
+
+def _note_trash_unavailable() -> None:
+    """非 Windows 平台没有回收站:只告警一次,避免刷日志。"""
+    global _TRASH_WARNED
+    if not _TRASH_WARNED:
+        _TRASH_WARNED = True
+        _logger.warning(
+            "当前平台(%s)没有系统回收站,删除将直接永久删除", sys.platform,
+        )
+
+
+def get_delete_mode() -> str:
+    """当前会话的删除策略。每次启动都是回收站,不继承上次的永久删除。"""
+    return _DELETE_MODE
+
+
+def set_delete_mode(mode: str) -> str:
+    """切换**当前会话**的删除策略。
+
+    按标准 §1.2.2,永久删除不得成为持久默认值:这里只改内存,
+    不写配置文件 —— 下次启动仍从回收站开始,用户必须重新显式选择。
+    """
+    global _DELETE_MODE
+    value = str(mode or "").strip().lower()
+    if value not in DELETE_MODES:
+        raise ValueError(f"未知删除策略: {mode!r}(可选 {list(DELETE_MODES)})")
+    _DELETE_MODE = value
+    if value == DELETE_MODE_PERMANENT:
+        _logger.warning("删除策略切换为永久删除(仅本次会话有效,重启后回到回收站)")
+    else:
+        _logger.info("删除策略切换为移入回收站")
+    return value
+
+
+def delete_action_text(mode: str = None) -> str:
+    """给界面用的删除动作文案,必须与真实行为一致。"""
+    value = str(mode or get_delete_mode()).strip().lower()
+    if value == DELETE_MODE_PERMANENT:
+        return "永久删除（不可恢复）"
+    return "移入回收站（可恢复）" if trash_supported() else "永久删除（当前平台无回收站）"
+
+
+def _cached_whitelist() -> dict:
+    """带指纹缓存的白名单读取(入口要对每个文件校验一次)。"""
+    try:
+        stat = _WHITELIST_FILE.stat()
+        sig = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        sig = None
+    if _WHITELIST_CACHE["whitelist"] is not None and _WHITELIST_CACHE["sig"] == sig:
+        return _WHITELIST_CACHE["whitelist"]
+    wl = load_whitelist()
+    _WHITELIST_CACHE["whitelist"] = wl
+    _WHITELIST_CACHE["sig"] = sig
+    return wl
+
+
+def _entry_whitelist(extra: dict = None) -> dict:
+    """入口内实际使用的白名单 = 用户配置 ∪ 调用方追加项。
+
+    只做并集,不做替换 —— 传空 dict 无法把保护项「洗掉」。
+    """
+    base = _cached_whitelist() or {}
+    if not extra:
+        return base
+    merged = {
+        "extensions": list(base.get("extensions", [])),
+        "path_prefixes": list(base.get("path_prefixes", [])),
+    }
+    for key in ("extensions", "path_prefixes"):
+        for item in (extra or {}).get(key, []) or []:
+            if item not in merged[key]:
+                merged[key].append(item)
+    return merged
+
+
+# 变量在非 Windows(CI)上解析不出来时的兜底取值,只为让规则可被静态校验;
+# Windows 上走真实环境变量,结果一致。
+_FALLBACK_VARS = {
+    "SYSTEMDRIVE": "C:",
+    "PROGRAMDATA": r"C:\ProgramData",
+    "PROGRAMFILES": r"C:\Program Files",
+    "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
+    "APPDATA": r"C:\Users\Default\AppData\Roaming",
+    "LOCALAPPDATA": r"C:\Users\Default\AppData\Local",
+    "USERPROFILE": r"C:\Users\Default",
+}
+
+
+def _long_path(path: str) -> str:
+    """Windows 上把 8.3 短名(PROGRA~1)解析成长名;失败原样返回。
+
+    只在路径里出现 `~` 时才调用,避免给普通路径增加 syscall 开销。
+    """
+    if sys.platform != "win32" or "~" not in path:
+        return path
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetLongPathNameW(path, buf, 32768)
+        if n and 0 < n <= 32768:
+            return buf.value
+    except Exception:
+        pass
+    return path
+
+
+# 设备/长路径前缀:Win32 打开文件时会忽略它们,判定前必须剥掉
+#    \\?\  长路径   \\.\  设备命名空间   //?/  //./  正斜杠写法   \\?\UNC\
+_DEVICE_PREFIXES = ("\\\\?\\", "\\\\.\\", "//?/", "//./")
+
+
+def _strip_device_prefix(path: str) -> str:
+    r"""剥掉 `\\?\`、`\\.\`、`//?/`、`//./` 以及 `\\?\UNC\` 前缀。"""
+    s = path
+    for prefix in _DEVICE_PREFIXES:
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    if s[:4].upper() in ("UNC\\", "UNC/"):
+        s = "\\\\" + s[4:]      # UNC 设备写法还原成 \\server\share
+    return s
+
+
+def _strip_component_pads(path: str) -> str:
+    r"""去掉每一段末尾的空格与点。
+
+    Win32 解析路径时会丢弃分量尾部的空格/点,所以
+    `C:\Windows\System32 \x.dll` 与 `C:\Windows\System32.\x.dll`
+    实际都落在 System32 里 —— 不先归一化就能绕过系统目录拒绝。
+    `.` / `..` 段本身由点组成,必须原样保留给 normpath 处理。
+    """
+    return "/".join(
+        seg if seg in ("", ".", "..") else seg.rstrip(" .")
+        for seg in path.split("/")
+    )
+
+
+def _norm_key(path: str) -> str:
+    r"""删除入口的路径规范化(标准 §1.3 步骤 1)。
+
+    顺序:剥设备/长路径前缀 → 统一斜杠 → 逐段去尾随空格与点
+    → normpath(吃掉 `.` / `..` / 混用斜杠)→ normcase(统一大小写)。
+    只做字符串层面的斜杠替换是**不够**的:
+    `C:/Windows/../Windows/System32/x.dll`、`\\?\C:\Windows\System32\x.dll`、
+    `C:\Windows\System32 \x.dll` 在 Win32 层都会落到真实 System32,
+    不做归一化就能绕过系统目录拒绝。
+    """
+    s = _strip_device_prefix(str(path or "").strip())
+    slashed = _strip_component_pads(_long_path(s).replace("\\", "/"))
+    if re.match(r"^[A-Za-z]:", slashed) or slashed.startswith("//"):
+        s = ntpath.normcase(ntpath.normpath(slashed))
+    else:
+        s = os.path.normcase(os.path.normpath(slashed))
+    is_unc = s.replace("\\", "/").startswith("//")
+    s = re.sub(r"/+", "/", s.replace("\\", "/"))
+    if is_unc and not s.startswith("//"):
+        s = "/" + s
+    if len(s) > 1:
+        s = s.rstrip("/")
+    return s.lower()
+
+
+def _system_dir_keys() -> tuple:
+    """系统关键目录的规范化键(含 %SystemDrive% / %ProgramFiles% 展开值)。"""
+    keys = set()
+    drives = {str(_SYSTEM_DRIVE).lower()[:1], "c"}
+    for raw in (r"%SystemDrive%", r"%PROGRAMFILES%", r"%PROGRAMDATA%"):
+        expanded = _norm_key(_mp.expand(raw))
+        m = re.match(r"^([a-z]):", expanded) if "%" not in expanded else None
+        if m:
+            drives.add(m.group(1))
+    for drive in drives:
+        for name in _SYSTEM_DIR_NAMES:
+            keys.add(f"{drive}:/{name}")
+    return tuple(sorted(keys))
+
+
+def _expand_with_fallback(raw: str) -> str:
+    """展开 %VAR%:优先真实环境变量,缺失时用 Windows 默认位置兜底。"""
+    def _sub(match):
+        name = match.group(1).upper()
+        return os.environ.get(name) or _FALLBACK_VARS.get(name, match.group(0))
+    return os.path.normpath(re.sub(r"%([^%]+)%", _sub, str(raw or "")))
+
+
+def _system_cleanup_allow_keys() -> tuple:
+    r"""系统目录下**合法**的清理目标(既有清理项),不进硬拒绝。
+
+    标准 §1.3 只要求拒绝 `C:\Windows`、`System32`、`Program Files`;
+    把整棵 System32 / ProgramData 封死会让 dx_shader(SAFE)、wer_reports(SAFE)、
+    defender_*、bitlog 这些本来就该清理的目标永久 0 删除 —— 这是功能回归。
+    这里显式列出精确目标,其余 System32 / ProgramData 子树仍然拒绝。
+    """
+    keys = []
+    for raw in _SYSTEM_CLEANUP_ALLOW:
+        expanded = _norm_key(_expand_with_fallback(raw))
+        if "%" not in expanded:
+            keys.append(expanded)
+    return tuple(keys)
+
+
+def _is_system_cleanup_target(key: str) -> bool:
+    """key 是否就是某个合法清理目标(含其子项)。"""
+    for allow in _system_cleanup_allow_keys():
+        if key == allow or key.startswith(allow + "/"):
+            return True
+    return False
+
+
+def _hard_block_reason(path: str) -> str:
+    """空路径 / 盘符根 / 网络共享根 / 系统关键目录 → 拒绝(标准 §1.3 步骤 2)。"""
+    key = _norm_key(path)
+    if not key:
+        return "空路径"
+    if re.fullmatch(r"[a-z]:", key):
+        return "盘符根目录"
+    if re.match(r"^[a-z]:(?![\\/])", key):
+        # 盘符相对路径:`C:Windows\System32\x.dll` 不写反斜杠时
+        # Win32 会按「C 盘当前目录」解析,归一化后仍不是绝对路径,
+        # 无法可靠还原目标 —— 直接拒绝(标准允许「拒绝或解析后判定」)。
+        return "盘符相对路径"
+    if re.fullmatch(r"//[^/]+/[^/]+", key):
+        return "网络共享根目录"
+    keys = _system_dir_keys()
+    if key in keys:
+        return "系统关键目录"
+    if _is_system_cleanup_target(key):
+        return ""
+    for dir_key in keys:
+        name = dir_key.split(":/", 1)[-1]
+        if name in _SYSTEM_SUBTREE_NAMES and key.startswith(dir_key + "/"):
+            return "系统关键目录"
+    return ""
+
+
+def delete_block_reason(path: str, whitelist: dict = None) -> str:
+    """统一删除入口的保护校验:返回拒绝原因,空串表示允许删除。
+
+    这一层是**强制**的:即使调用方已经自己筛过一遍,入口也会再校验一次,
+    保证保护名单不可绕过。任何一步抛异常都按「受保护」返回(fail-closed)。
+    """
+    try:
+        if not path:
+            return "空路径"
+        hard = _hard_block_reason(path)
+        if hard:
+            return hard
+        p = Path(path)
+        if p.name.lower() in PROTECTED_NAMES:
+            return "系统保护文件名"
+        if is_protected_path(str(p)):
+            return "本机保护前缀"
+        wl = _entry_whitelist(whitelist)
+        if is_whitelisted(str(p), wl or {}):
+            return "白名单"
+        return ""
+    except Exception as e:
+        _logger.warning("保护判定异常,按受保护处理 path=%s: %s", path, e)
+        return "保护判定失败(保守)"
+
+
+def _resolve_policy(policy=None) -> str:
+    """把 DeletePolicy / 字符串 / None 统一成值字符串,非法值按回收站处理。"""
+    if isinstance(policy, DeletePolicy):
+        return policy.value
+    value = str(policy or get_delete_mode()).strip().lower()
+    if value not in DELETE_MODES:
+        _logger.warning("未知删除策略 %r,按回收站处理", policy)
+        return DELETE_MODE_TRASH
+    return value

@@ -191,7 +191,7 @@ Windows 10/11 中文环境回退顺序：`Segoe UI` → `Microsoft YaHei UI`。�
 - **默认按内容判定**：MD5 是默认判定依据，「按内容(MD5,准)」只作为大目录下的性能开关。
 - **复制 / 删除 / 忽略 / 同步后一律自动重新比较**，让状态变化可见。
 - 目录复制走递归合并，不整目录覆盖。
-- 删除只进回收站，不做永久删除。
+- 删除默认只进回收站；永久删除只有本次运行在设置页显式切换后才生效（重启回到回收站，文案同步改成「永久删除」）。
 
 ## 4. 交互规范
 
@@ -212,4 +212,48 @@ Windows 10/11 中文环境回退顺序：`Segoe UI` → `Microsoft YaHei UI`。�
 - 不让「只比较」入口带任何写操作副作用。
 - 不让分组级全选跨档位生效。
 - 不用「大小 + 时间戳」作为默认判定依据（会漏判同秒同大小文件）。
-- 不做永久删除（右键删除一律进回收站）。
+- 不做默认永久删除（右键删除默认进回收站，永久删除需在设置里显式开启，且不跨会话记忆）。
+
+## 6. 模块边界与依赖方向（批次 4 / engine 拆分）
+
+### 6.1 分层
+
+| 层 | 文件 | 职责 | 允许依赖 |
+|---|---|---|---|
+| 定义与规则 | `engine/targets.py` | 本机档案 `machine_profile` 加载与保守模式、常量与日志、`CleanTarget`/`Level`/`Kind`、`_CLEAN_TARGET_SPECS`→`CLEAN_TARGETS`、白名单读写、删除策略 `DeletePolicy`/`DeleteResult`/`DeleteContext`、路径归一化 `_norm_key`、保护判定 `delete_block_reason` | 仅标准库 |
+| 系统接口 | `engine/winapi.py` | `is_admin`、DPI、`list_drives`、`get_disk_usage`、还原点、回收站（SHFileOperationW / SHEmptyRecycleBinW） | targets |
+| 文件操作 | `engine/fs_ops.py` | 路径展开、`human_size`、原子复制、安全删除、目录统计、scandir 并发遍历、**唯一删除入口** `delete_one`/`delete_many`（兼容包装 `delete_path`/`delete_paths`） | targets、winapi |
+| 扫描 | `engine/scanner.py` | 扫描策略（野生临时 / 应用缓存 / 保留最新 / 命令类）与 `Scanner` | targets、fs_ops |
+| 执行 | `engine/cleaner.py` | `Cleaner`：按会话白名单与策略调用删除入口并汇总 | targets、fs_ops、scanner |
+| 分析 | `engine/analyzer.py` | `Analyzer`：大文件 / 文件夹大小 / 重复文件 | fs_ops |
+| 会话装配 | `engine/session.py` | `CleanSession`、`prepare_clean_session`（GUI 与 CLI **唯一**装配入口） | targets、winapi、fs_ops、scanner |
+| 命令行 | `engine/cli.py` | `run_cli`、`run_headless`、`--scan/--clean/--profile`、`_safe_print` | 以上全部 |
+| 界面 | `ui/theme/palette.py`、`ui/components/*`、`ui/pages/*`、`ui/app.py`、`ui/legacy_app.py` | 配色令牌、Tk 组件、八个页面、应用骨架与旧版回退窗口 | `engine/*` 与 `ui/*` 自身，**不 import cleaner** |
+| 入口壳 | `cleaner.py` | `main()`、`if __name__`、全部旧名字再导出（UI 名字惰性导入） | engine、ui（惰性） |
+
+依赖方向（单向，无环）：
+
+```
+targets ← winapi ← fs_ops ← scanner ← cleaner / analyzer ← session ← cli
+                                                          ↖ ui/*（只读依赖 engine）
+cleaner.py（薄壳）→ engine/* + ui/*（ui 仅在 main() 内惰性导入）
+```
+
+### 6.2 约束
+
+1. **`engine/*` 不得 `import tkinter`，也不得 `import ui.*`**；`cleaner.py` 不含任何 Tk 类，
+   UI 名字（`WC` / `CURRENT_THEME` / 四个 Tab / `MainWindow` / `TK_AVAILABLE` …）由模块级
+   `__getattr__` 惰性提供，因此「无 tkinter 解释器 `import cleaner`」始终成立（`tests/static/test_engine_import.py`）。
+2. **业务逻辑不下沉到 `ui/`**：页面只做布局与交互，扫描 / 装配 / 删除 / 保护判定一律调用 `engine/*`；
+   页面里的 `delete_paths()` 等调用是唯一允许的写操作入口。
+3. **本机清理规则只进 `machine_profile.py`**：`engine/targets.py` 与 `_CLEAN_TARGET_SPECS` 不写死个人路径。
+4. **删除只走一个入口**：`engine/fs_ops.py` 的 `delete_one`/`delete_many`；`os.remove` / `unlink` /
+   `rmtree` / `SHFileOperationW` 只允许出现在该文件与 `engine/winapi.py` 的白名单函数内
+   （`tests/static/test_single_delete_entry.py` 扫 `cleaner.py` + `engine/` + `ui/`）。
+5. **会话内状态不跨进程**：`_DELETE_MODE`（默认回收站）、白名单缓存、保守模式状态都只在内存里，
+   不写进 `config.json`。
+6. **打桩点在归属模块**：引擎之间的调用使用模块属性（`rules.trash_supported()`、`winapi.move_to_recycle_bin()`），
+   便于在 `engine.targets` / `engine.winapi` / `engine.session` 上直接打桩，不在导入期绑定引用。
+7. **会重新绑定的全局量按模块属性读取**：`CURRENT_THEME` 在 `apply_theme()` 里被重新绑定，
+   界面层统一写 `palette.CURRENT_THEME`，不要 `from ... import CURRENT_THEME`。
+

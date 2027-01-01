@@ -89,15 +89,16 @@ def test_compare_only():
         a.mkdir()
         b.mkdir()
         _make_tree(a, {"same.txt": b"hello", "only_a.txt": b"aaa", "diff.txt": b"111"})
-        # diff.txt 用**不同大小**,消除「同大小同 mtime」歧义:
-        # 默认按 size+mtime 判定,同毫秒写出的同大小文件可能被判相同(见 file_sync 注释),
-        # 这条用例要验证的是「四种状态识别」,不该依赖 mtime 的运气。
-        _make_tree(b, {"same.txt": b"hello", "only_b.txt": b"bbb", "diff.txt": b"22222"})
+        _make_tree(b, {"same.txt": b"hello", "only_b.txt": b"bbb", "diff.txt": b"222"})
 
         # 对齐 same.txt 的修改时间：默认模式(size+mtime)才可能判为相同
         import os as _os
         st = (a / "same.txt").stat()
         _os.utime(b / "same.txt", (st.st_atime, st.st_mtime))
+        # diff.txt 大小相同、只有内容不同：默认模式靠 mtime 才能判「不同」,
+        # 这里显式拉开 5 秒,避免同一时钟节拍写入导致判定随文件系统抖动。
+        st_diff = (a / "diff.txt").stat()
+        _os.utime(b / "diff.txt", (st_diff.st_atime, st_diff.st_mtime + 5))
 
         before = sorted(p.name for p in b.iterdir())
         engine = SyncEngine()
@@ -213,23 +214,31 @@ def test_copy_to_left_direction():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ====================== 执行 ======================
-test_group_levels()
-test_group_check_helper()
-test_compare_only()
-test_compare_hash_mode()
-test_compare_ignore_patterns()
-test_copy_then_compare_updates()
-test_copy_to_left_direction()
 
 
-# ====================== 总结 ======================
-print(f"\n{'=' * 50}")
-print(f"通过: {PASS}    失败: {FAIL}")
-if ERRORS:
-    print("\n失败详情:")
-    for e in ERRORS:
-        print(f"  - {e}")
-print("=" * 50)
+def main():
+    """按顺序执行全部用例(仅直接运行时调用)。"""
+    # ====================== 执行 ======================
+    test_group_levels()
+    test_group_check_helper()
+    test_compare_only()
+    test_compare_hash_mode()
+    test_compare_ignore_patterns()
+    test_copy_then_compare_updates()
+    test_copy_to_left_direction()
 
-sys.exit(0 if FAIL == 0 else 1)
+
+    # ====================== 总结 ======================
+    print(f"\n{'=' * 50}")
+    print(f"通过: {PASS}    失败: {FAIL}")
+    if ERRORS:
+        print("\n失败详情:")
+        for e in ERRORS:
+            print(f"  - {e}")
+    print("=" * 50)
+
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

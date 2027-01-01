@@ -1,4 +1,4 @@
-"""ttk 控件样式：在 cleaner.make_styled_styles() 的基础上补充现代化外观。
+"""ttk 控件样式：在 ui.components.legacy.make_styled_styles() 的基础上补充现代化外观。
 
 所有颜色在调用时从 core.WC 读取，保证主题切换后重新执行即可生效。
 """

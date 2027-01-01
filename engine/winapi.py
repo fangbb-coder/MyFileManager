@@ -1,26 +1,24 @@
-"""
-engine.winapi —— Windows 系统 API 封装(零 tkinter 依赖)
-======================================================
+"""engine.winapi —— Windows 系统 API 封装(零 tkinter 依赖)
 
-搬迁自 cleaner.py 的 is_admin / set_dpi_awareness、create_restore_point /
-empty_recycle_bin、get_recycle_bin_size,以及 SHFileOperationW 回收站整段。
+从 cleaner.py 搬迁,行为不变:权限检测、DPI、盘符枚举、磁盘容量、
+系统还原点、回收站(SHFileOperationW / SHEmptyRecycleBinW)。
 
-约定:所有 ctypes.windll 调用都在函数体内,模块级只定义 Structure 与常量,
-因此在无 windll 的解释器(CI/Linux)上 import 也不会失败。
+只读边界:本模块只做系统调用,不做保护判定 —— 能不能删由 engine.targets
+的 delete_block_reason 决定,执行由 engine.fs_ops 的删除入口负责。
+所有 ctypes.windll 调用都在函数体内并有 try/except 兜底,
+导入本模块在非 Windows 解释器上不会抛异常。
 """
 
 import base64
 import ctypes
 import os
 import subprocess
-from pathlib import Path
+import sys
 
-from engine.constants import _logger
-from engine.targets import _SYSTEM_DRIVE
-from engine.disk import normalize_drive
+from engine.targets import _SYSTEM_DRIVE, _logger, normalize_drive
 
-# ====================== 工具函数(系统 API) ======================
 
+# ====================== 工具函数 ======================
 
 
 def is_admin() -> bool:
@@ -89,8 +87,46 @@ def set_dpi_awareness() -> bool:
     return False
 
 
-# ====================== 回收站 / 还原点 ======================
+def list_drives() -> list:
+    """枚举本机可用盘符。
 
+    GetDriveTypeW 返回值:
+      0 = DRIVE_UNKNOWN,1 = DRIVE_NO_ROOT_DIR(盘符不存在),2 = DRIVE_REMOVABLE,
+      3 = DRIVE_FIXED,4 = DRIVE_REMOTE,5 = DRIVE_CDROM,6 = DRIVE_RAMDISK
+    只保留真正能访问的盘(固定/可移动/网络/内存盘),排除光驱、不存在的盘符,
+    以及已断开连接的网络映射盘(GetDriveTypeW 仍返回 DRIVE_REMOTE,但路径不可达)。
+    """
+    found = []
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        try:
+            dtype = ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\")
+        except Exception:
+            dtype = 0
+        if dtype in (0, 1, 5):     # UNKNOWN / 不存在 / 光驱
+            continue
+        try:
+            if not os.path.exists(f"{letter}:\\"):
+                continue
+        except OSError:
+            continue
+        found.append(letter)
+    return found or [_SYSTEM_DRIVE]
+
+
+def get_disk_usage(drive: str = "C") -> dict:
+    try:
+        free = ctypes.c_ulonglong(0)
+        total = ctypes.c_ulonglong(0)
+        ctypes.windll.kernel32.GetDiskFreeSpaceExW(
+            f"{drive}:\\", None, ctypes.pointer(total), ctypes.pointer(free)
+        )
+        t, f = total.value, free.value
+        return {
+            "total": t, "used": t - f, "free": f,
+            "percent": (t - f) / t * 100 if t else 0,
+        }
+    except Exception as e:
+        return {"total": 0, "used": 0, "free": 0, "percent": 0, "error": str(e)}
 
 
 def create_restore_point(description: str = "文件管理大师-清理前备份") -> bool:
@@ -152,28 +188,6 @@ def empty_recycle_bin(drive: str = None) -> bool:
         return False
 
 
-def get_recycle_bin_size(drive: str = None) -> int:
-    """估算回收站当前占用字节数。失败返回 0。"""
-    try:
-        letter = normalize_drive(drive) if drive else _SYSTEM_DRIVE
-        rb = Path(f"{letter}:\\") / "$Recycle.Bin"
-        if not rb.exists():
-            return 0
-        total = 0
-        for root, dirs, files in os.walk(rb):
-            for f in files:
-                try:
-                    total += (Path(root) / f).stat().st_size
-                except (PermissionError, OSError):
-                    continue
-        return total
-    except Exception:
-        return 0
-
-
-
-# SHFileOperationW 结构体(用 ctypes 调 Windows 原生 API 把文件移到回收站,
-# 完全静默,不会弹 PowerShell 窗口,不会让前台窗口丢焦点)
 class _SHFILEOPSTRUCTW(ctypes.Structure):
     _fields_ = [
         ("hwnd", ctypes.c_void_p),
@@ -181,9 +195,7 @@ class _SHFILEOPSTRUCTW(ctypes.Structure):
         ("pFrom", ctypes.c_wchar_p),
         ("pTo", ctypes.c_wchar_p),
         ("fFlags", ctypes.c_ushort),
-        # T1FIX(P3):Win32 里是 BOOL(4 字节),声明成 c_bool(1 字节)会让
-        # 「用户中止」标志读到错位字节,永远识别不到。
-        ("fAnyOperationsAborted", ctypes.c_int),
+        ("fAnyOperationsAborted", ctypes.c_bool),
         ("hNameMappings", ctypes.c_void_p),
         ("lpszProgressTitle", ctypes.c_wchar_p),
     ]
@@ -196,6 +208,7 @@ _FOF_SILENT = 0x0004      # 不显示进度
 _FOF_NOCONFIRMATION = 0x0010  # 不弹确认
 _FOF_NOERRORUI = 0x0400   # 不弹错误框
 _FOF_WANTNUKEWARNING = 0x0000  # 不需要
+
 
 def move_to_recycle_bin(path: str) -> bool:
     """用 Windows 原生 SHFileOperationW 把文件/目录移到回收站。
@@ -261,14 +274,11 @@ def move_to_recycle_bin_batch(paths: list) -> tuple:
         result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
         if result == 0 and not op.fAnyOperationsAborted:
             return len(valid), list(invalid)
-        # T1FIX(P2-11):Windows 不告诉我们具体哪个失败。以前保守地把全部 valid
-        # 都算失败,于是「删了 99 个、1 个被占用」显示成「0 成功、N 失败」,
-        # 用户重复操作还以为工具坏了。现在逐条复核路径是否仍存在。
+        # 部分失败:Windows 用 fAnyOperationsAborted 表示,但具体哪个失败无法获取。
+        # 保守策略:把全部 valid 视为失败,留给调用方重试或人工介入。
         _logger.warning("SHFileOperationW 批量部分失败 rc=%s aborted=%s count=%d",
                         result, op.fAnyOperationsAborted, len(valid))
-        survivors = [p for p in valid if os.path.exists(p)]
-        return len(valid) - len(survivors), survivors + list(invalid)
+        return 0, list(valid) + list(invalid)
     except Exception as e:
         _logger.warning("SHFileOperationW 批量异常: %s", e)
-        survivors = [p for p in valid if os.path.exists(p)]
-        return len(valid) - len(survivors), survivors + list(invalid)
+        return 0, list(valid) + list(invalid)

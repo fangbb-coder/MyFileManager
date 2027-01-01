@@ -2,7 +2,23 @@
 
 Tkinter 没有全局换肤能力，而页面实例必须保留（否则会丢失扫描结果），
 因此用「旧主题色值 → 新主题色值」映射递归改写已存在的控件颜色。
+
+无 tkinter 环境下 `tk` 退化为只提供占位类型的垫片，保证模块仍可导入，
+`isinstance(widget, tk.Button)` 这类判断退化为 False。
 """
+
+try:
+    import tkinter as tk
+except ImportError:
+    # 无 tkinter（CI / Linux / 精简运行环境）时本模块仍必须可导入：
+    # tk 只保留类型判断用的占位控件类，import 期不解引用任何真实 GUI 能力。
+    class _TkShim:
+        """无 tkinter 时的 `tk` 占位：只提供类型判断用的控件占位类。"""
+
+        class Button:
+            """`tk.Button` 的占位类型，真实控件永远不会是它的实例。"""
+
+    tk = _TkShim()
 
 _OPTIONS = (
     "bg", "fg",

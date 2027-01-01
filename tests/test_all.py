@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))  # for test_utils, mocks
+sys.path.insert(0, str(Path(__file__).parent.parent))  # 仓库根优先:直接运行本文件时也要能导入产品包
 
 from cleaner import (
     human_size, get_disk_usage, calculate_dir_size,
@@ -15,7 +16,7 @@ from cleaner import (
     _scan_wild_temp, _scan_for_deletion,
     Analyzer, Scanner, Cleaner,
     CLEAN_TARGETS, APP_NAME, APP_VERSION,
-    safe_remove_dir, _remove_files_concurrent,
+    safe_remove_dir, delete_paths,
     # 新增:覆盖本轮 P0 / 改名 / dataclass 改动
     sanitize_path_prefixes, create_restore_point,
     build_allowed_command, AllowedCommand, Level, Kind, CleanTarget,
@@ -27,33 +28,6 @@ from cleaner import (
     is_admin, set_dpi_awareness, _fix_tcl_tk_paths_for_pyinstaller,
 )
 from test_utils import hash_steps
-
-
-def impl_module(obj):
-    """返回对象**实现**所在的模块名,用作 mock.patch 的前缀。
-
-    薄壳化后 cleaner 的引擎函数是从 engine.* 逐符号导入的,函数体里的
-    `input()` / `sys` / `_APP_DIR` 都解析在**定义处**(engine.cli / engine.constants),
-    不在 cleaner 模块上。直接 patch "cleaner.input" 已经打不中了 ——
-    这里按 `obj.__module__` 定位真实宿主,两种布局(薄壳前后)都能工作。
-    """
-    return getattr(obj, "__module__", "cleaner") or "cleaner"
-
-
-def read_impl_source() -> str:
-    """读取「全部实现源码」:cleaner.py + engine/ 下所有 .py 拼在一起。
-
-    很多用例是「源码里必须出现 def xxx」这类静态断言。薄壳化把这些实现
-    迁到了 engine/,只扫 cleaner.py 会全部误报。这里把两边拼起来,
-    对实现位置的迁移不敏感 —— 但**只用于确认「存在」**,不做边界断言。
-    """
-    root = Path(__file__).parent.parent
-    parts = [(root / "cleaner.py").read_text(encoding="utf-8")]
-    eng = root / "engine"
-    if eng.is_dir():
-        for f in sorted(eng.rglob("*.py")):
-            parts.append(f.read_text(encoding="utf-8"))
-    return "\n".join(parts)
 
 
 class TestRunner:
@@ -153,7 +127,12 @@ def test_scandir(tmp):
 
 
 def test_concurrent_delete(tmp):
-    """验证并发删除:1000 个文件,8 线程,要全部删掉,结果 >= 期望大小。"""
+    """验证并发批量删除:1000 个文件,8 线程,要全部删掉,体量对得上。
+
+    默认策略是回收站:freed=0,字节计入 recycled;回收站不可用的机器
+    (或强制永久删除)则计入 freed。两种语义都接受,只要求
+    removed==1000 且 freed+recycled==1024000。
+    """
     import time
     d = Path(tmp) / "del"
     d.mkdir()
@@ -164,12 +143,15 @@ def test_concurrent_delete(tmp):
         fp.write_bytes(payload)
         files.append((fp, 1024))
     t0 = time.time()
-    removed, freed = _remove_files_concurrent(files, workers=8)
+    stats = delete_paths([fp for fp, _ in files], workers=8)
     dt = time.time() - t0
-    assert removed == 1000, f"删 {removed},期望 1000"
-    assert freed == 1000 * 1024
+    removed = stats["removed"]
+    released = stats["freed"] + stats["recycled"]
+    assert removed == 1000, f"删 {removed},期望 1000(模式 {stats['mode']})"
+    assert released == 1000 * 1024, \
+        f"释放+回收 {released},期望 {1000 * 1024}(模式 {stats['mode']})"
     assert not any(f.exists() for f, _ in files)
-    print(f"  PASS  并发删 1000 文件 in {dt:.3f}s")
+    print(f"  PASS  并发删 1000 文件 in {dt:.3f}s(模式 {stats['mode']})")
 
 
 def test_safe_remove_dir_parallel(tmp):
@@ -552,7 +534,7 @@ def test_create_restore_point_uses_encoded_command(r):
         captured["cmd"] = cmd
         return fake_proc
 
-    with mock.patch("cleaner.subprocess.run", side_effect=_fake_run):
+    with mock.patch("engine.winapi.subprocess.run", side_effect=_fake_run):
         ok = create_restore_point("my-test")
     assert ok is True
     cmd = captured["cmd"]
@@ -582,7 +564,7 @@ def test_create_restore_point_description_sanitized(r):
 
     # 尝试注入:Stop-Process -Force ; 第二个语句 Restart-Computer
     nasty = "evil'; Stop-Process -Force; Restart-Computer; '"
-    with mock.patch("cleaner.subprocess.run", side_effect=_fake_run):
+    with mock.patch("engine.winapi.subprocess.run", side_effect=_fake_run):
         create_restore_point(nasty)
     encoded = captured["cmd"][captured["cmd"].index("-EncodedCommand") + 1]
     decoded = base64.b64decode(encoded).decode("utf-16-le")
@@ -772,7 +754,7 @@ def test_legacy_migration_helper(r):
             if p.exists():
                 p.unlink()
         with mock.patch.dict(os.environ, {"APPDATA": str(fake_appdata)}):
-            with mock.patch(f"{impl_module(_migrate_legacy_appdata)}._APP_DIR", new_dir):
+            with mock.patch("engine.targets._APP_DIR", new_dir):
                 _migrate_legacy_appdata()
         # 新目录应出现 whitelist.json + config.json
         assert (new_dir / "whitelist.json").exists(), "whitelist.json 未迁移"
@@ -795,19 +777,19 @@ def test_safe_input_handles_no_stdin(r):
     RuntimeError: input(): lost sys.stdin。_safe_input 必须兜底。
     """
     # 路径 1:input() 抛 RuntimeError → 返回 default
-    with mock.patch(f"{impl_module(_safe_input)}.input", side_effect=RuntimeError("input(): lost sys.stdin")):
+    with mock.patch("engine.cli.input", side_effect=RuntimeError("input(): lost sys.stdin")):
         out = _safe_input("> ", "fallback1")
         assert out == "fallback1", f"path1 期望 fallback1,实际 {out!r}"
     # 路径 2:input() 抛 EOFError → 返回 default
-    with mock.patch(f"{impl_module(_safe_input)}.input", side_effect=EOFError):
+    with mock.patch("engine.cli.input", side_effect=EOFError):
         out = _safe_input("> ", "fallback2")
         assert out == "fallback2", f"path2 期望 fallback2,实际 {out!r}"
     # 路径 3:input() 抛 KeyboardInterrupt → 返回 default
-    with mock.patch(f"{impl_module(_safe_input)}.input", side_effect=KeyboardInterrupt):
+    with mock.patch("engine.cli.input", side_effect=KeyboardInterrupt):
         out = _safe_input("> ", "fallback3")
         assert out == "fallback3", f"path3 期望 fallback3,实际 {out!r}"
     # 路径 4:用户正常输入 → 原样返回
-    with mock.patch(f"{impl_module(_safe_input)}.input", return_value="hello"):
+    with mock.patch("engine.cli.input", return_value="hello"):
         out = _safe_input("> ", "x")
         assert out == "hello", f"path4 期望 hello,实际 {out!r}"
     print("  PASS  _safe_input 兜底 RuntimeError/EOFError/KeyboardInterrupt")
@@ -816,20 +798,20 @@ def test_safe_input_handles_no_stdin(r):
 def test_has_stdin_detection(r):
     """_has_stdin 检测 stdin 是否可用(GUI 子系统 / pipe 关闭均视为不可用)。"""
     # 路径 1:stdin=None → 不可用
-    with mock.patch(f"{impl_module(_has_stdin)}.sys") as fake_sys:
+    with mock.patch("engine.cli.sys") as fake_sys:
         fake_sys.stdin = None
         assert _has_stdin() is False
     # 路径 2:stdin 没有 isatty(像 pipe 文件) → 不可用
     class FakeStdinNoIsatty:
         pass  # 没有 isatty 属性
-    with mock.patch(f"{impl_module(_has_stdin)}.sys") as fake_sys:
+    with mock.patch("engine.cli.sys") as fake_sys:
         fake_sys.stdin = FakeStdinNoIsatty()
         assert _has_stdin() is False
     # 路径 3:stdin 有 isatty → 可用
     class FakeStdinOk:
         def isatty(self):
             return True
-    with mock.patch(f"{impl_module(_has_stdin)}.sys") as fake_sys:
+    with mock.patch("engine.cli.sys") as fake_sys:
         fake_sys.stdin = FakeStdinOk()
         assert _has_stdin() is True
     print("  PASS  _has_stdin 识别 None / 无 isatty / 正常 stdin")
@@ -843,8 +825,8 @@ def test_run_cli_no_stdin_safe(r):
     """
     import io
     # 关键:用 mock 替换 builtin input + 把 sys.stdin 设为 None
-    with mock.patch(f"{impl_module(_has_stdin)}.sys") as fake_sys, \
-         mock.patch(f"{impl_module(_safe_input)}.input", side_effect=RuntimeError("input(): lost sys.stdin")):
+    with mock.patch("engine.cli.sys") as fake_sys, \
+         mock.patch("engine.cli.input", side_effect=RuntimeError("input(): lost sys.stdin")):
         fake_sys.stdin = None
         # run_cli 默认 choice='q'(来自 _safe_input 的 default),静默退出
         # 不应该抛任何异常
@@ -920,7 +902,7 @@ def test_main_gui_fallback_logs_traceback(r):
     1) except 块里有 _logger.error("GUI 启动失败:"...)
     2) except 块后有 if not _has_stdin() → sys.exit(1) 兜底
     """
-    src = read_impl_source()
+    src = (_REPO_ROOT / "cleaner.py").read_text(encoding="utf-8")
     # 1. 验证 except 块写 _logger.error
     assert 'except Exception as e' in src, "缺 except Exception 块"
     # 找到 main() 函数内的 except 块
@@ -947,7 +929,7 @@ def test_main_dpi_called_at_entry(r):
                           side_effect=lambda: call_log.append("dpi") or True), \
          mock.patch.object(_cleaner_mod, "is_admin",
                           side_effect=lambda: call_log.append("admin") or True), \
-         mock.patch.object(_cleaner_mod, "TK_AVAILABLE", False), \
+         mock.patch.object(_cleaner_mod, "_tk_present", return_value=False), \
          mock.patch.object(_cleaner_mod, "_has_stdin", return_value=True), \
          mock.patch.object(_cleaner_mod, "run_cli"):
         _cleaner_mod.main()
@@ -965,7 +947,7 @@ def test_status_lbl_initialized(r):
     `self._build_status_bar()` 调用,导致 status_lbl 属性永远不存在,
     CleanerTab._refresh_disk → _set_status 时 AttributeError。
     """
-    src = read_impl_source()
+    src = _LEGACY_WINDOW_SRC
     # 1. grep 验证 __init__ 中有 _build_status_bar 调用
     # 找到 class MainWindow 范围
     cls_start = src.find("class MainWindow:")
@@ -1002,19 +984,13 @@ def test_set_status_no_attributeerror(r):
 
     通过 grep 验证:任何 _set_status / set_status 路径访问的 self.X 属性,
     都在 _build_status_bar 或其他 _build_X 中有创建。
-
-    注:T1 修复后 _set_status 把真正的控件写入挪到 _set_status_impl
-    (为了在 worker 线程里安全地转投主线程),所以这里同时扫描这两个函数体。
     """
-    src = read_impl_source()
-    bodies = []
-    for fname in ("_set_status", "_set_status_impl"):
-        m = re.search(rf"def {fname}\(self[^)]*\):(.*?)(?=\n    def |\nclass )",
-                      src, re.DOTALL)
-        if m:
-            bodies.append(m.group(1))
-    assert bodies, "_set_status 方法未找到"
-    body = "\n".join(bodies)
+    src = _LEGACY_WINDOW_SRC
+    # _set_status 方法访问的属性
+    set_status = re.search(r"def _set_status\(self[^)]*\):(.*?)(?=\n    def |\nclass )",
+                           src, re.DOTALL)
+    assert set_status, "_set_status 方法未找到"
+    body = set_status.group(1)
     # 提取 self.X 引用
     used_attrs = set(re.findall(r"self\.(\w+)", body))
     # 关键属性:status_lbl, task_progress, task_progress_pct, task_stage_lbl
@@ -1041,7 +1017,7 @@ def test_build_status_bar_called_in_init(r):
     这个测试是 task-fix-status-lbl 的核心验收点 — 防止以后再次
     误删调用。
     """
-    src = read_impl_source()
+    src = _LEGACY_WINDOW_SRC
     # 提取 MainWindow.__init__ 函数体
     init_match = re.search(
         r"class MainWindow:\s*\n\s*def __init__\(self\):(.*?)(?=\n    def |\nclass )",
@@ -1063,7 +1039,7 @@ def test_all_mainwindow_build_methods_called_in_init(r):
     task-fix-status-lbl 的根因:新增 _build_status_bar 后忘了在 __init__ 调它。
     本测试作为通用防漏:以后新增 _build_X 方法但漏调会在 CI 立刻报警。
     """
-    src = _read_cleaner_src()
+    src = _LEGACY_WINDOW_SRC
 
     # 找 class MainWindow 范围(到下一个 class 之前)
     cls_start = src.find("class MainWindow:")
@@ -1139,7 +1115,7 @@ def test_responsive_layout(r):
     主要靠 root 4 行 grid_rowconfigure(0=固定标题/1=固定进度条/2=Notebook 主区/3=日志)
     实现。
     """
-    src = read_impl_source()
+    src = _LEGACY_WINDOW_SRC
     # 1. root.rowconfigure ≥4 行
     rowcfg = len(re.findall(r"self\.root\.rowconfigure\(", src))
     assert rowcfg >= 4, f"root.rowconfigure 应 ≥4,实际 {rowcfg}"
@@ -1163,7 +1139,8 @@ def test_tab_key_widgets_fill_both(r):
     - CleanerTab: list_card(L3114) + canvas/canvas_inner
     - BigFilesTab / FolderSizeTab / DuplicateTab: result_card + tree + scroll
     """
-    src = read_impl_source()
+    # 4 个 Tab 的实装在 ui/pages/ 下,日志区在旧版主窗口(ui/legacy_app.py)
+    src = _TABS_SRC + "\n" + _LEGACY_WINDOW_SRC
     # 找 4 个 Tab 的关键 fill=BOTH, expand=True 组合出现次数
     # CleanerTab.list_card / BigFilesTab.result_card / FolderSizeTab.result_card / DuplicateTab.result_card
     fill_both_expand = len(re.findall(r"\.pack\(fill=tk\.BOTH,\s*expand=True", src))
@@ -1230,13 +1207,35 @@ def test_hash_steps_50_elimination(r):
 
 # ===================== UI 调整(task-ui-adjust)测试 =====================
 
-_CLEANER_SRC = Path(__file__).parent.parent / "cleaner.py"
+_REPO_ROOT = Path(__file__).parent.parent
+_CLEANER_SRC = _REPO_ROOT / "cleaner.py"
 
 
-def _read_cleaner_src() -> str:
-    """实现源码(cleaner.py + engine/)。薄壳化后引擎实现已迁到 engine/,
-    只读 cleaner.py 会让「def xxx 应定义」这类断言全部误报。"""
-    return read_impl_source()
+def _read_src(relpath: str) -> str:
+    """按「归属文件」取源码:静态断言只读它真正该读的那个文件。
+
+    批次 4 拆分后把十来个文件拼成一个大字符串,assertIn 这类断言会失去可定位性
+    (代码搬走后断言仍可能绿),所以这里一律逐文件读、由断言自己指明归属。
+    """
+    return (_REPO_ROOT / relpath).read_text(encoding="utf-8")
+
+
+_ENTRY_SRC = _read_src("cleaner.py")                  # 兼容壳:main() + 再导出表
+_CLI_SRC = _read_src("engine/cli.py")                 # 无头 CLI / PyInstaller 路径修正
+_WINAPI_SRC = _read_src("engine/winapi.py")           # is_admin / set_dpi_awareness
+_LEGACY_WINDOW_SRC = _read_src("ui/legacy_app.py")    # 回退界面 MainWindow
+_LEGACY_COMPONENTS_SRC = _read_src("ui/components/legacy.py")  # 旧组件 / make_styled_styles
+_APP_SRC = _read_src("ui/app.py")                     # 默认启动路径(新骨架)
+_JUNK_PAGE_SRC = _read_src("ui/pages/junk_files.py")  # 垃圾清理页(disk_bar 归属)
+_TABS_SRC = "\n".join(
+    _read_src(f"ui/pages/{name}") for name in (
+        "junk_files.py", "large_files.py", "folder_size.py", "duplicate_files.py")
+)
+# 「恰为 2 个 Progressbar」这类精确计数断言:只在旧界面的归属文件集合里数,
+# 不并入新骨架(ui/app.py、ui/components/progress.py)自己的创建点。
+_UI_LEGACY_OWNED_SRC = "\n".join(
+    (_LEGACY_WINDOW_SRC, _TABS_SRC, _LEGACY_COMPONENTS_SRC)
+)
 
 
 def test_ui_progress_bars_dual_purpose(r):
@@ -1248,7 +1247,8 @@ def test_ui_progress_bars_dual_purpose(r):
       - 旧的 CleanerTab 内 self.progress / self.progress_pct 已删除
       - CleanerTab 右侧「本次进度」卡片已移除
     """
-    src = _read_cleaner_src()
+    # 计数只在旧界面的归属文件集合里数(不含新骨架自己的进度条)
+    src = _UI_LEGACY_OWNED_SRC
 
     # 1. 仅 2 个 ttk.Progressbar(创建点)
     create_points = re.findall(r"ttk\.Progressbar\s*\(", src)
@@ -1256,10 +1256,12 @@ def test_ui_progress_bars_dual_purpose(r):
         f"应有 2 个 Progressbar 创建点,实际 {len(create_points)}"
     )
 
-    # 2. 两个属性存在
-    assert "self.disk_bar = ttk.Progressbar" in src, "disk_bar 应作为 self 属性存在"
-    assert "self.task_progress = ttk.Progressbar" in src, (
-        "task_progress 应作为 self 属性存在"
+    # 2. 两个属性各自在归属文件里:disk_bar 属于垃圾清理页,task_progress 属于主窗口状态栏
+    assert "self.disk_bar = ttk.Progressbar" in _JUNK_PAGE_SRC, (
+        "disk_bar 应作为 ui/pages/junk_files.py 的 self 属性存在"
+    )
+    assert "self.task_progress = ttk.Progressbar" in _LEGACY_WINDOW_SRC, (
+        "task_progress 应作为 ui/legacy_app.py 的 self 属性存在"
     )
 
     # 3. 旧的 CleanerTab 内 self.progress 已删除(避免重复)
@@ -1271,24 +1273,12 @@ def test_ui_progress_bars_dual_purpose(r):
         r"^\s*self\.progress_pct\s*=", src, re.MULTILINE,
     ), "旧 self.progress_pct = ... 应已删除(注释里提及不算)"
 
-    # 4. 验证两种用途:disk_bar 的 value 在 disk usage 路径上设置
-    #    task_progress 的 value 在 set_status 进度路径上设置
-    #    通过代码上下文位置断言
-    disk_bar_idx = src.find("self.disk_bar = ttk.Progressbar")
-    task_progress_idx = src.find("self.task_progress = ttk.Progressbar")
-    # task_progress 必须在 disk_bar 之后定义(L3086 vs L4619)
-    assert disk_bar_idx < task_progress_idx, (
-        f"disk_bar 应早于 task_progress 定义"
-        f"(disk={disk_bar_idx}, task={task_progress_idx})"
-    )
-
-    # 5. 两种进度条用不同 length/style 标识区分用途
-    #    task_progress 有 length=240(明确宽度),disk_bar 用 fill=tk.X(自适应宽度)
-    assert 'length=240' in src.split("self.task_progress = ttk.Progressbar")[1][:300], (
-        "task_progress 应有 length=240 参数(固定宽度)"
-    )
-    # disk_bar 在源码附近用 fill=tk.X pack
-    assert 'self.disk_bar.pack(fill=tk.X' in src, (
+    # 4. 两种用途用不同 length/style 区分(跨文件比位置无意义,改为各自断言)
+    #    task_progress 有 length=240(固定宽度),disk_bar 用 fill=tk.X(自适应宽度)
+    assert 'length=240' in _LEGACY_WINDOW_SRC.split(
+        "self.task_progress = ttk.Progressbar"
+    )[1][:300], "task_progress 应有 length=240 参数(固定宽度)"
+    assert 'self.disk_bar.pack(fill=tk.X' in _JUNK_PAGE_SRC, (
         "disk_bar 应 fill=tk.X 自适应宽度"
     )
 
@@ -1319,9 +1309,9 @@ def test_ui_log_text_height_and_wrap(r):
 def test_ui_main_window_geometry(r):
     """UI 调整:主窗口 geometry 应包含 v3.3 调整后的尺寸。
 
-    cleaner.py L4395: self.root.geometry("1100x780")
+    ui/legacy_app.py: self.root.geometry("1100x780")
     """
-    src = _read_cleaner_src()
+    src = _LEGACY_WINDOW_SRC
 
     # 找 MainWindow 类内的 self.root.geometry(...) 调用
     # 简化:全局搜 self.root.geometry(...)
@@ -1341,43 +1331,48 @@ def test_ui_main_window_geometry(r):
 
 
 def test_ui_styled_styles_call_chain(r):
-    """UI 调整:make_styled_styles 仍在 _apply_theme / MainWindow 启动时调用。
+    """UI 调整:make_styled_styles 仍在主题切换 / 两套窗口启动时调用。
 
     主题切换时需重新配置 Treeview / Progressbar 等 ttk 样式颜色。
+    归属:定义在 ui/components/legacy.py;旧窗口直接调用,新骨架经 core 注入调用。
     """
-    src = _read_cleaner_src()
-
     # 1. make_styled_styles 函数定义存在
-    assert "def make_styled_styles" in src, "make_styled_styles 函数应定义"
-
-    # 2. _apply_theme / apply_theme 中调用
-    assert "make_styled_styles()" in src, "应至少一处调用 make_styled_styles()"
-
-    # 3. WC.Horizontal.TProgressbar 样式被配置
-    assert "WC.Horizontal.TProgressbar" in src, (
-        "WC.Horizontal.TProgressbar 样式应被配置"
-    )
-    # 至少 3 处出现:1 处 style.configure + 2 个 Progressbar 引用
-    # (configure 调用 1 次 + disk_bar 1 次 + task_progress 1 次)
-    assert src.count("WC.Horizontal.TProgressbar") >= 3, (
-        f"WC.Horizontal.TProgressbar 应至少 3 次出现,"
-        f"实际 {src.count('WC.Horizontal.TProgressbar')}"
+    assert "def make_styled_styles" in _LEGACY_COMPONENTS_SRC, (
+        "make_styled_styles 应定义在 ui/components/legacy.py"
     )
 
-    # 4. log_text.configure 在 _apply_theme 中
-    #    主题切换后,日志框颜色也要更新
-    apply_theme_match = re.search(
-        r"def\s+_apply_theme.*?(?=\n    def\s|\nclass\s|\Z)",
-        src, re.DOTALL,
+    # 2. 两条启动路径都调用:旧窗口(直接)+ 新骨架(经 core)
+    assert "make_styled_styles()" in _LEGACY_WINDOW_SRC, (
+        "ui/legacy_app.py 的启动/切换主题路径应调用 make_styled_styles()"
     )
-    if apply_theme_match is not None:
-        apply_theme_body = apply_theme_match.group(0)
-        assert "self.log_text.configure" in apply_theme_body, (
-            "_apply_theme 应调用 self.log_text.configure"
-        )
+    assert "core.make_styled_styles()" in _APP_SRC, (
+        "ui/app.py 的构建/切换主题路径应调用 core.make_styled_styles()"
+    )
+
+    # 3. WC.Horizontal.TProgressbar 样式名:配置处 + 两个进度条引用处必须一致
+    #    (拆分成 "palette.WC.Horizontal..." 会让 4 个页面静默回落 ttk 默认外观)
+    assert "WC.Horizontal.TProgressbar" in _LEGACY_COMPONENTS_SRC, (
+        "WC.Horizontal.TProgressbar 样式应在 ui/components/legacy.py 中配置"
+    )
+    assert "WC.Horizontal.TProgressbar" in _JUNK_PAGE_SRC, (
+        "ui/pages/junk_files.py 的 disk_bar 应使用 WC.Horizontal.TProgressbar"
+    )
+    assert "WC.Horizontal.TProgressbar" in _LEGACY_WINDOW_SRC, (
+        "ui/legacy_app.py 的 task_progress 应使用 WC.Horizontal.TProgressbar"
+    )
+
+    # 4. 主题切换后日志框颜色也要更新(旧窗口的 _on_theme_change)
+    theme_match = re.search(
+        r"def\s+_on_theme_change.*?(?=\n    def\s|\nclass\s|\Z)",
+        _LEGACY_WINDOW_SRC, re.DOTALL,
+    )
+    assert theme_match is not None, "ui/legacy_app.py 应有 _on_theme_change"
+    assert "self.log_text.configure" in theme_match.group(0), (
+        "_on_theme_change 应调用 self.log_text.configure"
+    )
 
     print(
-        "  PASS  UI 调整:make_styled_styles 调用链 + log_text.configure 在 _apply_theme 中"
+        "  PASS  UI 调整:make_styled_styles 调用链 + log_text.configure 在主题切换中"
     )
 
 
@@ -1440,8 +1435,7 @@ def test_cli_run_cli_handles_no_stdin(r):
 
 def test_responsive_layout_root_grid_weights(r):
     """新版侧边栏骨架：固定侧栏 + 自适应主区，最小尺寸 1040×700。"""
-    app_path = Path(__file__).parent.parent / "ui" / "app.py"
-    src = app_path.read_text(encoding="utf-8")
+    src = _APP_SRC
 
     assert 'self.root.minsize(1040, 700)' in src, "主窗口最小尺寸应为 1040×700"
     assert "self.root.columnconfigure(0, weight=0)" in src, "侧边栏列应固定宽度"
@@ -1453,13 +1447,68 @@ def test_responsive_layout_root_grid_weights(r):
     print("  PASS  新版响应式骨架: sidebar=0, main column=1, row=1, minsize=(1040,700)")
 
 
+def test_new_app_build_methods_called_in_init(r):
+    """默认启动路径(ui/app.py)的等价守卫:类内构建方法都必须在 __init__ 调用。
+
+    `cleaner.main()` 优先启动 ui/app.py(`ui/legacy_app.py` 只是回退),
+    但此前所有静态守卫都只盯回退界面 —— 新骨架漏调 _build_shell 不会有任何报警。
+    """
+    src = _APP_SRC
+    cls_start = src.find("class MainWindow:")
+    assert cls_start >= 0, "ui/app.py 应有 class MainWindow"
+    next_cls = src.find("\nclass ", cls_start + 1)
+    cls_body = src[cls_start:next_cls if next_cls > 0 else len(src)]
+
+    init_match = re.search(r"def __init__\(self[^)]*\):(.*?)(?=\n    def |\Z)",
+                          cls_body, re.DOTALL)
+    assert init_match, "ui/app.py 的 MainWindow.__init__ 未找到"
+    init_body = init_match.group(1)
+
+    builders = set(re.findall(r"def (_build_\w+|_bind_keys)\(self", cls_body))
+    assert builders, "ui/app.py 的 MainWindow 应有 _build_X / _bind_keys 方法"
+    missing = sorted(b for b in builders if f"self.{b}()" not in init_body)
+    assert not missing, f"以下构建方法未在 __init__ 中调用: {missing}"
+
+    # 首个页面必须真的被显示(status_lbl / header 等都在 _build_shell 里创建)
+    assert 'self.show_page("overview")' in init_body, "__init__ 应显示首页"
+    print(f"  PASS  默认启动路径:__init__ 调用了全部 {len(builders)} 个构建方法 {sorted(builders)}")
+
+
+def test_new_app_pages_cover_nav_items(r):
+    """默认启动路径(ui/app.py):每个导航项都要有页面分支和页头元数据。
+
+    `_ensure_page` 的 else 兜底是设置页,新增导航项忘了写分支时会静默打开设置页。
+    """
+    src = _APP_SRC
+    nav_block = re.search(r"NAV_ITEMS = \[(.*?)\n\]", src, re.DOTALL)
+    assert nav_block is not None, "ui/app.py 应有 NAV_ITEMS"
+    nav_keys = re.findall(r'\("(\w+)"', nav_block.group(1))
+    assert len(nav_keys) == 8, f"NAV_ITEMS 应为 8 项,实际 {len(nav_keys)}: {nav_keys}"
+
+    ensure = re.search(r"def _ensure_page\(self, key\):(.*?)(?=\n    def )", src, re.DOTALL)
+    assert ensure is not None, "ui/app.py 应有 _ensure_page"
+    body = ensure.group(1)
+    missing = [k for k in nav_keys[:-1] if f'key == "{k}"' not in body]
+    assert not missing, f"_ensure_page 缺页面分支(会静默落到设置页): {missing}"
+    assert "else:" in body and "SettingsPage" in body, "settings 应由 else 兜底创建 SettingsPage"
+
+    meta_block = re.search(r"PAGE_META = \{(.*?)\n\}", src, re.DOTALL)
+    assert meta_block is not None, "ui/app.py 应有 PAGE_META"
+    meta_keys = set(re.findall(r'"(\w+)": \(', meta_block.group(1)))
+    assert set(nav_keys) <= meta_keys, (
+        f"PAGE_META 缺页头文案: {sorted(set(nav_keys) - meta_keys)}"
+    )
+    print(f"  PASS  默认启动路径:{len(nav_keys)} 个导航项都有页面分支 + 页头元数据")
+
+
 def test_responsive_layout_sticky_nsew_and_ew(r):
     """响应式布局:sticky=NSEW 用于主伸缩区,sticky=EW 用于固定行。
 
     - sticky='nsew' (至少 2 处):notebook + log_panel — 跟随 row weight 伸缩
     - sticky='ew' (至少 2 处):顶部标题栏 + 顶部 task_progress — 横向铺满但高度固定
     """
-    src = _read_cleaner_src()
+    # 这三类改造点都在旧主窗口里(ui/legacy_app.py),只读该归属文件
+    src = _LEGACY_WINDOW_SRC
 
     # sticky=nsew (不区分大小写) 至少 2 处
     nsew_count = len(re.findall(r'sticky\s*=\s*["\']nsew["\']', src, re.IGNORECASE))
@@ -1559,11 +1608,11 @@ def test_main_calls_fix_tcl_tk_paths_first(r):
     关键:_fix_tcl_tk_paths 必须早于 tkinter / MainWindow 任何引用,否则
     tcl/tk 路径解析失败,即使后续 DPI 设置正确也会抛 Tcl_InitError。
     """
-    src = _read_cleaner_src()
+    src = _ENTRY_SRC
 
-    # 函数定义存在
-    assert "def _fix_tcl_tk_paths_for_pyinstaller" in src, (
-        "_fix_tcl_tk_paths_for_pyinstaller 函数应定义"
+    # 函数定义存在(归属 engine/cli.py)
+    assert "def _fix_tcl_tk_paths_for_pyinstaller" in _CLI_SRC, (
+        "_fix_tcl_tk_paths_for_pyinstaller 应定义在 engine/cli.py"
     )
 
     # main() 主体中 _fix_tcl_tk_paths 调用位置早于其他关键调用
@@ -1599,16 +1648,16 @@ def test_main_calls_fix_tcl_tk_paths_first(r):
 
 def test_main_dpi_awareness_fallback_warning(r):
     """修复:set_dpi_awareness 失败时仅 warning,不阻塞启动。"""
-    src = _read_cleaner_src()
-
-    # set_dpi_awareness 函数定义
-    assert "def set_dpi_awareness" in src, "set_dpi_awareness 函数应定义"
+    # 函数归属 engine/winapi.py,main() 里的 warning 归属 cleaner.py
+    assert "def set_dpi_awareness" in _WINAPI_SRC, (
+        "set_dpi_awareness 应定义在 engine/winapi.py"
+    )
 
     # 函数体内有 try/except 多层 fallback(Per-Monitor V2 → system DPI aware)
     # 用 regex 找 try 块数量
     func_match = re.search(
         r"def set_dpi_awareness.*?(?=\ndef |\nclass |\Z)",
-        src, re.DOTALL,
+        _WINAPI_SRC, re.DOTALL,
     )
     assert func_match is not None, "set_dpi_awareness 函数体应可解析"
     body = func_match.group(0)
@@ -1624,7 +1673,7 @@ def test_main_dpi_awareness_fallback_warning(r):
     # main() 中调用 set_dpi_awareness 后有 warning 日志
     assert re.search(
         r'set_dpi_awareness\(\).*?_logger\.warning',
-        src, re.DOTALL,
+        _ENTRY_SRC, re.DOTALL,
     ), "main() 调用 set_dpi_awareness 失败时应有 _logger.warning"
     print("  PASS  GUI 启动修复:set_dpi_awareness 双 API 兜底 + 失败仅 warning")
 
@@ -1637,7 +1686,7 @@ def test_main_fallback_messagebox_contains_traceback_info(r):
     - 日志路径
     - Python 版本 + admin 状态
     """
-    src = _read_cleaner_src()
+    src = _ENTRY_SRC
 
     # messagebox.showerror 出现在 main() 兜底分支
     assert "messagebox.showerror" in src, "应有 messagebox.showerror 调用"
@@ -1669,19 +1718,17 @@ def test_main_fallback_messagebox_contains_traceback_info(r):
 def test_main_is_admin_called(r):
     """修复:main() 入口必须检测 is_admin(),非管理员提示 + CLI 兜底。
 
-    is_admin() 在 cleaner.py 中应通过双 API 兜底:
+    is_admin() 在 engine/winapi.py 中应通过双 API 兜底:
     - 优先 ctypes.windll.shell32.IsUserAnAdmin()
     - 失败 fallback 到 WindowsError + token 检查
     """
-    src = _read_cleaner_src()
-
-    # is_admin 函数定义
-    assert "def is_admin" in src, "is_admin 函数应定义"
+    # 函数归属 engine/winapi.py,main() 里的提示归属 cleaner.py
+    assert "def is_admin" in _WINAPI_SRC, "is_admin 应定义在 engine/winapi.py"
 
     # 函数体内应尝试 ctypes.windll.shell32.IsUserAnAdmin 双 API 之一
     func_match = re.search(
         r"def is_admin.*?(?=\ndef |\nclass |\Z)",
-        src, re.DOTALL,
+        _WINAPI_SRC, re.DOTALL,
     )
     assert func_match is not None
     body = func_match.group(0)
@@ -1694,7 +1741,7 @@ def test_main_is_admin_called(r):
     # main() 调用 is_admin 后有非管理员提示
     assert re.search(
         r'is_admin\(\).*?非管理员|不是管理员',
-        src, re.DOTALL,
+        _ENTRY_SRC, re.DOTALL,
     ), "main() 调用 is_admin 后应有非管理员提示"
     print("  PASS  GUI 启动修复:is_admin 双 API 兜底 + main() 调用")
 
@@ -1834,6 +1881,8 @@ def main():
     r.run("_has_stdin 正确检测 None / 无 isatty", lambda t: test_cli_has_stdin_detects_none(r))
     r.run("run_cli 无 stdin 优雅退出", lambda t: test_cli_run_cli_handles_no_stdin(r))
     r.run("root grid weights + minsize", lambda t: test_responsive_layout_root_grid_weights(r))
+    r.run("新骨架 __init__ 调用全部构建方法", lambda t: test_new_app_build_methods_called_in_init(r))
+    r.run("新骨架导航项都有页面分支", lambda t: test_new_app_pages_cover_nav_items(r))
     r.run("sticky=nsew / ew 数量", lambda t: test_responsive_layout_sticky_nsew_and_ew(r))
 
     r.section("GUI 启动修复(task-fix-gui-startup)")

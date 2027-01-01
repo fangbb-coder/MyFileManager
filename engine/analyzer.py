@@ -1,24 +1,22 @@
-"""
-engine.analyzer —— 磁盘分析:大文件 / 文件夹大小 / 重复文件(零 tkinter 依赖)
-=======================================================================
+"""engine.analyzer —— 磁盘分析(零 tkinter 依赖)
 
-搬迁自 cleaner.py 的 Analyzer 类,原样搬入。
+从 cleaner.py 搬迁,行为不变:大文件 Top-N、文件夹大小、重复文件三级校验。
+只读扫描 + 哈希,不删除、不写配置。
 """
 
 import hashlib
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
 
-from engine.disk import human_size
 from engine.fs_ops import (
-    _SKIP_DIRS, _is_reparse_dir, calculate_dir_size, scandir_files_parallel,
+    _SKIP_DIRS, calculate_dir_size, human_size, scandir_files_parallel,
 )
 
 
-# ====================== 磁盘分析器 ======================
+# ====================== 磁盘分析器(新) ======================
 
 
 class Analyzer:

@@ -1,51 +1,20 @@
 """相同文件比对页：比较两个文件夹中内容相同的文件（大小预筛 + MD5）。
 
 后端复用 file_sync.SyncEngine.find_same_files（移植自 MyFileManager）。
-
-P2-10（删除语义）：结果表的每一行是「A 的一份 + B 的一份」，
-所以删除入口按**单侧**拆开：
-  - 主入口「删除 A 侧选中」/「删除 B 侧选中」：只动一侧，另一侧的同一份内容保留；
-  - 次要入口「删除此组两侧」：先弹提示，再要用户敲 DELETE 强确认，
-    语义是「把这份内容彻底删掉」，默认不给，避免一次点错毁掉两份。
-
-P2-6（线程）：worker 线程只碰引擎与队列，界面更新一律经 self.after 回主线程。
 """
 
 import os
 import queue
 import threading
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from file_sync import SyncEngine
-from ui.components import policy_text
 from ui.components.buttons import make_button
 from ui.components.cards import Card, HintLabel, SectionTitle
 from ui.components.inputs import make_entry
-from ui.pages._common import (
-    DESTRUCTIVE_KEYWORD,
-    confirm_title,
-    deleted_phrase,
-    delete_paths,
-    describe_delete_policy,
-    open_parent_folder,
-    resolve_delete_policy,
-    typed_confirm,
-    validate_dir_pair,
-)
 from ui.theme import tokens
-
-# 结果表列序：A 侧 / B 侧 / 大小。两侧删除都按这个下标取路径。
-SIDE_A = 0
-SIDE_B = 1
-SIDE_LABELS = {SIDE_A: "A", SIDE_B: "B"}
-
-# 本页删除动作的真实策略（policy_text.PAGE_POLICY["same"] = 回收站）。
-# 「删除此组两侧」是内容彻底删除，永远走永久删除，不受这里影响。
-PAGE_KEY = "same"
-
-# 单侧删除走永久删除时才附加的提醒（可恢复时不会出现）
-_PERMANENT_HINT = "提示：此操作不可撤销，请确认后再继续。"
 
 
 class FindSamePage(tk.Frame):
@@ -85,9 +54,8 @@ class FindSamePage(tk.Frame):
         make_entry(opts, self.core, self.ignore_var).pack(
             side=tk.LEFT, fill=tk.X, expand=True, ipady=5)
 
-        # 第一行：查找 / 停止 / 清空
         actions = tk.Frame(self, bg=WC.BG)
-        actions.pack(fill=tk.X, pady=(0, tokens.SM))
+        actions.pack(fill=tk.X, pady=(0, tokens.MD))
 
         self.start_btn = make_button(actions, self.core, "查找相同文件", self._on_start,
                                      kind="primary", padx=tokens.LG, pady=6)
@@ -98,6 +66,10 @@ class FindSamePage(tk.Frame):
         self.stop_btn.pack(side=tk.LEFT, padx=(tokens.SM, 0))
         self.stop_btn.config(state=tk.DISABLED)
 
+        self.delete_btn = make_button(actions, self.core, "删除选中行（两侧）", self._on_delete,
+                                      kind="secondary", padx=tokens.MD, pady=6)
+        self.delete_btn.pack(side=tk.LEFT, padx=(tokens.SM, 0))
+
         self.clear_btn = make_button(actions, self.core, "清空结果", self._on_clear,
                                      kind="ghost", padx=tokens.MD, pady=6)
         self.clear_btn.pack(side=tk.LEFT, padx=(tokens.SM, 0))
@@ -106,46 +78,12 @@ class FindSamePage(tk.Frame):
                                   bg=WC.BG, fg=WC.TEXT2)
         self.count_lbl.pack(side=tk.RIGHT)
 
-        # 第二行：删除入口。单侧两个主入口 + 次要位置的「两侧」强确认入口。
-        delete_bar = tk.Frame(self, bg=WC.BG)
-        delete_bar.pack(fill=tk.X, pady=(0, tokens.MD))
-
-        tk.Label(delete_bar, text="删除选中行：", font=tokens.FONT_SMALL,
-                 bg=WC.BG, fg=WC.TEXT2).pack(side=tk.LEFT)
-
-        self.delete_a_btn = make_button(
-            delete_bar, self.core, "删除 A 侧选中", lambda: self._on_delete_side(SIDE_A),
-            kind="secondary", padx=tokens.MD, pady=5)
-        self.delete_a_btn.pack(side=tk.LEFT, padx=(tokens.XS, 0))
-
-        self.delete_b_btn = make_button(
-            delete_bar, self.core, "删除 B 侧选中", lambda: self._on_delete_side(SIDE_B),
-            kind="secondary", padx=tokens.MD, pady=5)
-        self.delete_b_btn.pack(side=tk.LEFT, padx=(tokens.SM, 0))
-
-        self.pair_hint_lbl = tk.Label(
-            delete_bar, text="（只删一侧，另一侧内容保留）", font=tokens.FONT_SMALL,
-            bg=WC.BG, fg=WC.TEXT3)
-        self.pair_hint_lbl.pack(side=tk.LEFT, padx=(tokens.SM, 0))
-
-        # 次要位置：靠右、低强调的「删除此组两侧」，需要强确认
-        self.delete_pair_btn = make_button(
-            delete_bar, self.core, "删除此组两侧…", self._on_delete_both,
-            kind="ghost", padx=tokens.SM, pady=5)
-        self.delete_pair_btn.pack(side=tk.RIGHT)
-
-        # 说明句从真实策略派生（policy_text 单一出处）：
-        # 单侧删除走回收站，两侧删除是内容彻底删除，两者要分别说清。
-        self.hint = HintLabel(
+        hint = HintLabel(
             self, self.core,
-            "说明：基于文件内容（大小 + MD5）比对，与文件名无关。"
-            "删除按单侧执行：请分别选「A 侧」或「B 侧」，"
-            f"单侧删除的后果是「{describe_delete_policy(self.core, page=PAGE_KEY, short=True)}」；"
-            "「删除此组两侧」会把这份内容在两边的副本一起删掉"
-            f"（{describe_delete_policy(self.core, explicit='permanent', short=True)}），"
-            f"需输入 {DESTRUCTIVE_KEYWORD} 确认。",
+            "说明：基于文件内容（大小 + MD5）比对，与文件名无关；"
+            f"删除将{self.core.delete_action_text()}（删除策略见「设置 → 删除方式」）。",
         )
-        self.hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.SM, 0))
+        hint.pack(side=tk.BOTTOM, fill=tk.X, pady=(tokens.SM, 0))
 
         # 结果表
         result_card = Card(self, self.core, padding=tokens.SM)
@@ -171,18 +109,12 @@ class FindSamePage(tk.Frame):
         self._context_iid = None
         self.tree.bind("<Button-3>", self._show_context_menu)
         self.context_menu = tk.Menu(self.tree, tearoff=0)
-        self.context_menu.add_command(label="打开 A 文件所在位置",
-                                      command=lambda: self._open_side(SIDE_A))
-        self.context_menu.add_command(label="打开 B 文件所在位置",
-                                      command=lambda: self._open_side(SIDE_B))
+        self.context_menu.add_command(label="打开 A 文件所在位置", command=lambda: self._open_side(0))
+        self.context_menu.add_command(label="打开 B 文件所在位置", command=lambda: self._open_side(1))
         self.context_menu.add_separator()
-        self.context_menu.add_command(label="删除 A 侧选中",
-                                      command=lambda: self._on_delete_side(SIDE_A))
-        self.context_menu.add_command(label="删除 B 侧选中",
-                                      command=lambda: self._on_delete_side(SIDE_B))
-        self.context_menu.add_separator()
-        self.context_menu.add_command(
-            label=f"删除该行两侧（需输入 {DESTRUCTIVE_KEYWORD}）", command=self._on_delete_both)
+        self.context_menu.add_command(label="删除 A 文件", command=lambda: self._delete_side(0))
+        self.context_menu.add_command(label="删除 B 文件", command=lambda: self._delete_side(1))
+        self.context_menu.add_command(label="删除该行两侧文件", command=self._delete_context_pair)
 
     def _path_row(self, parent, label, var, browse_cmd):
         WC = self.core.WC
@@ -204,9 +136,7 @@ class FindSamePage(tk.Frame):
         self._browse(self.dir_b_var, "选择文件夹 B")
 
     def _browse(self, var, title):
-        initial = var.get().strip()
-        if not initial or not os.path.isdir(initial):
-            initial = os.path.expanduser("~")
+        initial = var.get().strip() or str(Path.home())
         path = filedialog.askdirectory(parent=self, title=title, initialdir=initial)
         if path:
             var.set(path)
@@ -214,12 +144,16 @@ class FindSamePage(tk.Frame):
     def _on_start(self):
         if self.busy:
             return
-        dir_a, dir_b, error = validate_dir_pair(
-            self.dir_a_var.get().strip(), self.dir_b_var.get().strip())
-        if error:
-            # 同一个目录 / 互相包含 在这里就被挡下：否则「删除一侧」会
-            # 连带把对面的比对基准也删掉，结果表会整体失真。
-            self.log_fn(f"[比对] {error}", "warn")
+        dir_a = self.dir_a_var.get().strip()
+        dir_b = self.dir_b_var.get().strip()
+        if not dir_a or not os.path.isdir(dir_a):
+            self.log_fn("[比对] 文件夹 A 不存在或未选择", "warn")
+            return
+        if not dir_b or not os.path.isdir(dir_b):
+            self.log_fn("[比对] 文件夹 B 不存在或未选择", "warn")
+            return
+        if os.path.normcase(os.path.abspath(dir_a)) == os.path.normcase(os.path.abspath(dir_b)):
+            self.log_fn("[比对] 请选择两个不同的文件夹", "warn")
             return
 
         self.busy = True
@@ -239,8 +173,6 @@ class FindSamePage(tk.Frame):
         ).start()
 
     def _worker(self, dir_a, dir_b, ignore):
-        # 线程里只碰引擎与队列，不碰任何 Tk 控件（P2-6 线程范式）：
-        # 完成/进度/日志一律经 _log_queue 与 self.after 回到主线程。
         result = []
         try:
             result = self.engine.find_same_files(
@@ -249,17 +181,13 @@ class FindSamePage(tk.Frame):
         except Exception as exc:
             self._log_queue.put(f"[比对] 出错: {exc}")
         finally:
-            self._post(self._on_done, result)
-
-    def _post(self, callback, *args):
-        """把回调投递回 Tk 主线程（self.after 在 Tk 里是线程安全的）。"""
-        try:
-            self.after(0, callback, *args)
-        except (RuntimeError, tk.TclError):
-            pass
+            self.after(0, self._on_done, result)
 
     def _on_progress(self, progress, current_file):
-        self._post(self._apply_progress, progress, current_file)
+        try:
+            self.after(0, self._apply_progress, progress, current_file)
+        except Exception:
+            pass
 
     def _apply_progress(self, progress, current_file):
         if not self.winfo_exists():
@@ -268,7 +196,6 @@ class FindSamePage(tk.Frame):
         self.status_fn(f"比对中... {pct}%", pct / 100.0)
 
     def _on_engine_log(self, entry):
-        # 引擎日志可能来自任意线程，只入队，由主线程定时取走。
         self._log_queue.put(str(entry))
 
     def _drain_logs(self):
@@ -284,9 +211,8 @@ class FindSamePage(tk.Frame):
         except Exception:
             pass
         try:
-            if self.winfo_exists():
-                self.after(200, self._drain_logs)
-        except tk.TclError:
+            self.after(200, self._drain_logs)
+        except Exception:
             pass
 
     def _on_stop(self):
@@ -357,119 +283,56 @@ class FindSamePage(tk.Frame):
     def _open_side(self, index):
         path = self._context_path(index)
         if path and os.path.isfile(path):
-            if not open_parent_folder(self.core, path):
-                self.log_fn(f"[比对] 打开所在位置失败: {path}", "err")
+            try:
+                os.startfile(os.path.dirname(path))
+            except OSError as exc:
+                self.log_fn(f"[比对] 打开所在位置失败: {exc}", "err")
 
-    # ---------- 删除：单侧 / 两侧 ----------
+    def _delete_side(self, index):
+        path = self._context_path(index)
+        if path:
+            self._delete_paths([path])
 
-    def _selected_side_paths(self, index):
-        """当前选中行里某一侧的路径（去重保序）。"""
+    def _delete_context_pair(self):
+        paths = [self._context_path(index) for index in (0, 1)]
+        self._delete_paths([path for path in paths if path])
+
+    def _on_delete(self):
+        if self.busy:
+            return
         paths = []
         for iid in self.tree.selection():
             values = self.tree.item(iid).get("values") or []
-            if index < len(values):
-                paths.append(str(values[index]))
-        return list(dict.fromkeys(path for path in paths if path))
+            paths.extend(str(values[index]) for index in (0, 1) if index < len(values))
+        self._delete_paths(paths)
 
-    def _on_delete_side(self, index):
-        """单侧删除：主入口。只删 A 侧或只删 B 侧，另一侧的同一份内容保留。"""
-        if self.busy:
+    def _delete_paths(self, paths):
+        unique_paths = list(dict.fromkeys(path for path in paths if path))
+        if not unique_paths:
+            self.log_fn("[比对] 请先选择要删除的文件", "warn")
             return
-        label = SIDE_LABELS.get(index, "?")
-        paths = self._selected_side_paths(index)
-        if not paths:
-            self.log_fn(f"[比对] 请先勾选要删除的「{label} 侧」行", "warn")
-            return
-        policy = resolve_delete_policy(self.core, page=PAGE_KEY)
-        preview = "\n".join(paths[:10])
-        more = f"\n... 以及另外 {len(paths) - 10} 个文件" if len(paths) > 10 else ""
-        body = (f"{describe_delete_policy(self.core, explicit=policy)}\n\n"
-                f"仅删除 {label} 侧这 {len(paths)} 个文件，另一侧的内容保留：\n\n"
-                f"{preview}{more}")
-        hint = self._side_confirm_hint(policy)
-        if hint:
-            body = f"{hint}\n\n{body}"
+        action = self.core.delete_action_text()
+        preview = "\n".join(unique_paths[:10])
+        more = f"\n... 以及另外 {len(unique_paths) - 10} 个文件" if len(unique_paths) > 10 else ""
         if not messagebox.askyesno(
-            f"{confirm_title(self.core, explicit=policy, page=PAGE_KEY)}（{label} 侧）",
-            body,
+            "确认删除",
+            f"将以下 {len(unique_paths)} 个文件{action}？\n\n{preview}{more}",
             parent=self,
         ):
             return
-        self._apply_delete(paths, policy=policy, permanent=False)
 
-    def _side_confirm_hint(self, policy):
-        """单侧删除的额外提醒：只有不可恢复时才补一句（可恢复留空）。"""
-        if policy_text.is_recoverable(policy):
-            return ""
-        return policy_text.confirm_hint(policy) or _PERMANENT_HINT
-
-    def _on_delete_both(self):
-        """次要入口「删除此组两侧」：语义是彻底删掉这份内容，需强确认。"""
-        if self.busy:
-            return
-        selection = list(self.tree.selection())
-        if not selection:
-            self.log_fn("[比对] 请先勾选要删除的行", "warn")
-            return
-        paths = []
-        for iid in selection:
-            values = self.tree.item(iid).get("values") or []
-            paths.extend(str(values[index]) for index in (SIDE_A, SIDE_B)
-                         if index < len(values))
-        paths = list(dict.fromkeys(path for path in paths if path))
-        if not paths:
-            self.log_fn("[比对] 选中行没有可删除的路径", "warn")
-            return
-
-        preview = "\n".join(paths[:6])
-        more = f"\n... 以及另外 {len(paths) - 6} 个文件" if len(paths) > 6 else ""
-        # 第一道：普通确认，把「两份一起没了」说在前面
-        if not messagebox.askyesno(
-            "删除此组两侧（内容彻底删除）",
-            f"这一操作会把选中的 {len(selection)} 组相同文件的**两侧**副本一起删掉，"
-            f"共 {len(paths)} 个文件。\n"
-            "两侧都删掉后这份内容就没有了，任何一侧都找不回来。\n"
-            "只想清掉多余副本时，请改用「删除 A 侧选中」或「删除 B 侧选中」。\n\n"
-            f"{describe_delete_policy(self.core, explicit='permanent')}\n\n"
-            f"{preview}{more}\n\n继续？",
-            parent=self,
-        ):
-            return
-        # 第二道：强确认，输入 DELETE（引擎既有 ask_typed_confirmation）
-        if not typed_confirm(
-            self.core, self,
-            "强确认：删除两侧",
-            f"请确认你明白「两侧文件都会被彻底删除」：\n{preview}{more}\n\n"
-            f"输入 {DESTRUCTIVE_KEYWORD} 以继续（大小写敏感）：",
-            DESTRUCTIVE_KEYWORD,
-        ):
-            self.log_fn("[比对] 已取消「删除此组两侧」", "info")
-            return
-        self._apply_delete(paths, policy="permanent", permanent=True)
-
-    def _apply_delete(self, paths, policy=None, permanent=False):
-        """真正执行删除，并同步清理结果表与计数。"""
-        done, failed = delete_paths(self.core, paths, policy=policy, permanent=permanent)
-        phrase = deleted_phrase(self.core, policy=policy, permanent=permanent)
-        if failed:
-            self.log_fn(f"[比对] {len(failed)} 个文件{phrase}失败", "warn")
-        if done:
-            self.log_fn(f"[比对] 已{phrase} {len(done)} 个文件", "ok")
-            self._drop_results(set(done))
+        # 统一删除入口：策略(回收站/永久)与保护名单都由引擎决定
+        stats = self.core.delete_paths(unique_paths)
+        if stats["errors"]:
+            self.log_fn(f"[比对] {stats['errors']} 个文件删除失败", "warn")
+        if stats["skipped"]:
+            self.log_fn(f"[比对] {stats['skipped']} 个文件命中保护名单，已跳过", "warn")
+        removed = {path for path in unique_paths if not os.path.exists(path)}
+        if removed:
+            self.log_fn(f"[比对] 已{action} {len(removed)} 个文件", "ok")
+            self.results = [
+                pair for pair in self.results
+                if pair[0] not in removed and pair[1] not in removed
+            ]
+            self._render_results()
         self.count_lbl.config(text=f"共 {len(self.results)} 对相同文件")
-
-    def _drop_results(self, removed):
-        """成功删除后把相关行从结果表里去掉（两侧都还有效的配对才保留）。"""
-        if not removed:
-            return
-        kept = []
-        for pair in self.results:
-            path_a, path_b = pair[0], pair[1]
-            if path_a in removed or path_b in removed:
-                continue
-            # 一侧已被删掉时该配对其实也失效了
-            if not os.path.exists(path_a) or not os.path.exists(path_b):
-                continue
-            kept.append(pair)
-        self.results = kept
-        self._render_results()
