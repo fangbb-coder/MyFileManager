@@ -7328,6 +7328,45 @@ def _has_stdin() -> bool:
         return False
 
 
+def _stdout_usable() -> bool:
+    """判断 sys.stdout 能否安全 print。
+
+    PyInstaller console=False 打包后 sys.stdout 是 None(或已被关闭的流),
+    此时任何 print 都会抛 AttributeError / ValueError,并在 GUI 起来之前
+    把进程静默结束(表现为双击无反应)。
+    """
+    s = getattr(sys, "stdout", None)
+    if s is None:
+        return False
+    try:
+        s.write("")
+        return True
+    except Exception:
+        return False
+
+
+def _safe_print(*args, **kwargs) -> None:
+    """有可用 stdout 才打印,永不抛。GUI 版双击启动时 stdout 不可用。
+
+    启动路径(main() 里在 GUI 创建之前的提示)必须走这里:裸 print 在
+    windowed exe 下会直接终止进程,窗口一次都建不出来。
+    """
+    if not _stdout_usable():
+        try:
+            _logger.info(" ".join(str(a) for a in args))
+        except Exception:
+            pass
+        return
+    try:
+        print(*args, **kwargs)
+    except Exception:
+        # UnicodeEncodeError(gbk 控制台无法编码 ✓/ℹ 等字符)也不能中断启动
+        try:
+            _logger.warning("print 失败: %s", args[:1])
+        except Exception:
+            pass
+
+
 # ---- PyInstaller Tcl/Tk 数据兜底(v3.3.2 修复 GUI 启动 Tcl_InitError)----
 def _fix_tcl_tk_paths_for_pyinstaller():
     """PyInstaller --onefile 打包后 sys._MEIPASS 是临时解压目录;
@@ -7356,15 +7395,17 @@ def main():
         msg = profile_note()
         diag = profile_diagnostic()
         _logger.warning("保护档案未加载:%s 诊断:%s", msg, diag or "无")
-        print("=" * 60)
-        print("  ⚠ 本机保护档案未加载,已进入保守模式")
-        print("    所有删除都会被拒绝,高级系统操作已禁用")
-        print(f"    {msg}")
+        # 关键:启动路径必须走 _safe_print —— console=False 打包版 stdout 不可用,
+        # 裸 print 会抛异常,在 GUI 创建之前就把进程静默结束。
+        _safe_print("=" * 60)
+        _safe_print("  ⚠ 本机保护档案未加载,已进入保守模式")
+        _safe_print("    所有删除都会被拒绝,高级系统操作已禁用")
+        _safe_print(f"    {msg}")
         if diag:
             # 校验报错里带条目编号,必须让用户/日志看得到
             for line in diag.splitlines()[:8]:
-                print(f"    诊断: {line}")
-        print("=" * 60)
+                _safe_print(f"    诊断: {line}")
+        _safe_print("=" * 60)
 
     _HEADLESS_FLAGS = ("--profile", "--scan", "--clean", "--headless")
     if any(f in sys.argv for f in _HEADLESS_FLAGS):
@@ -7377,11 +7418,11 @@ def main():
     if not is_admin():
         # 不再强制提权(exe 的 uac_admin=False),普通权限也能清理全部用户级缓存。
         # 这里只提示高级档受限,不再拦截 GUI 启动。
-        print("=" * 60)
-        print("  ℹ 当前不是管理员权限")
-        print("  用户级清理(临时文件 / 浏览器缓存 / 开发工具缓存)可正常执行")
-        print("  高级系统操作(组件存储 / 关闭休眠 / 卷影副本)需右键「以管理员身份运行」")
-        print("=" * 60)
+        _safe_print("=" * 60)
+        _safe_print("  ℹ 当前不是管理员权限")
+        _safe_print("  用户级清理(临时文件 / 浏览器缓存 / 开发工具缓存)可正常执行")
+        _safe_print("  高级系统操作(组件存储 / 关闭休眠 / 卷影副本)需右键「以管理员身份运行」")
+        _safe_print("=" * 60)
         if "--cli" in sys.argv:
             # 双保险:即使显式 --cli,无 stdin 时也不调用 input()
             if _has_stdin():
@@ -7398,7 +7439,7 @@ def main():
         except Exception as e:
             import traceback as _tb
             _logger.error("新版 UI 启动失败,回退旧界面:\n%s", _tb.format_exc())
-            print(f"新版 UI 启动失败: {e},回退旧界面")
+            _safe_print(f"新版 UI 启动失败: {e},回退旧界面")
         try:
             MainWindow().run()
             return
@@ -7406,12 +7447,12 @@ def main():
             # 完整 traceback 写 logger,便于排查 .exe 启动失败根因
             import traceback as _tb
             tb_text = _tb.format_exc()
-            print(f"GUI 启动失败: {e},回退 CLI")
+            _safe_print(f"GUI 启动失败: {e},回退 CLI")
             _logger.error("GUI 启动失败:\n%s", tb_text)
 
     # 兜底:CLI 模式要求 stdin 可用;不可用时直接退出(避免 input() 抛 RuntimeError)
     if not _has_stdin():
-        print("[CLI] 无可用 stdin(可能是 GUI 子系统打包或受限环境),改弹窗提示后退出。")
+        _safe_print("[CLI] 无可用 stdin(可能是 GUI 子系统打包或受限环境),改弹窗提示后退出。")
         _logger.error("CLI 模式无 stdin 可用,退出码 1")
         if TK_AVAILABLE:
             try:
