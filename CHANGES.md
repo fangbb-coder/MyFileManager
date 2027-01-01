@@ -405,6 +405,7 @@ Linux 侧只验证「字符串归一化后被判定为系统目录」这一可�
 | `file_sync.py` | `sync_one_way` / `sync_two_way` 开头校验源目录；`_scan_files` 返回 `(files, errors)`（`get_file_info` 失败、`os.walk` 报错都记录）；errors 非空禁止 `sync_delete`（one_way 跳过删除、two_way 跳过差异判定）；`compare_directories` 同步解包；删除仍只经 `cleaner.delete_path` |
 | `fm_utils.py` | 无改动（`copy_file` 自批次 1 起已是「临时文件 + `os.replace`」原子实现，本次仅补用例） |
 | `tests/engine/` | 新增 `test_prepare_session.py`(25)、`test_sync_guard.py`(5)、`test_copy_atomic.py`(3) |
+| `tests/ui/test_clean_session_flow.py` | 新增(3)：`CleanerTab._on_clean` 的会话装配（假 Tk / 假线程，不启 mainloop） |
 | `tests/static/test_engine_import.py` | 新增：屏蔽 tkinter 后 `import cleaner` 与 `--scan --json` 必须成功 |
 | `tests/test_functional.py`、`tests/test_p0_fixes.py` | 旧脚本的 `Cleaner(...)` 构造补 `whitelist`（构造契约变更的必然结果） |
 | `README.md` | 命令行章节补 `--policy` / `--allow-advanced` / `--dry-run` 与迁移说明 |
@@ -426,7 +427,7 @@ Linux 侧只验证「字符串归一化后被判定为系统目录」这一可�
 ### 13.3 验收（Linux 沙箱实测）
 
 ```
-python -m unittest discover -s tests -t .        # Ran 84 tests ... OK
+python -m unittest discover -s tests -t .        # Ran 87 tests ... OK（批次 2 收口时实测，含 tests/ui 3 条）
 python cleaner.py --clean --level advanced --yes # 退出码 2 + 「需显式加 --allow-advanced」
 python cleaner.py --clean --level advanced --allow-advanced --dry-run
                                                  # 「已跳过 5 项(需要管理员权限)」并列出 dism/hibernation/vss/cleanmgr
@@ -453,4 +454,76 @@ python -c "import cleaner; print(len(cleaner.CLEAN_TARGETS))"   # 106(无 tkinte
 其它出口项：
 - 同步三条防护（源缺失 / 扫描不完整 / 停止请求）= `tests/engine/test_sync_guard.py` 5 条用例全绿；
 - 无 tkinter：`python -c "import cleaner; print(len(cleaner.CLEAN_TARGETS))"` → 106，`python cleaner.py --scan --json` 可跑（`tests/static/test_engine_import.py` 门禁）；
-- `copy_file` 原子替换未再改动：`atomic_copy` 的临时文件建在**目标同目录**（不会跨卷），`os.replace` 失败时清理临时文件并返回 False、旧目标原样保留。**不采用**计划里「回退为直接覆盖复制」的兜底——直接覆盖会截断旧文件，等于把批次 1 修掉的数据丢失问题重新引入；覆盖失败交由同步流程记为错误并在界面提示。
+- `copy_file` 原子替换未再改动：`atomic_copy` 的临时文件建在**目标同目录**（不会跨卷），`os.replace` 失败时清理临时文件并返回 False、旧目标原样保留。**不采用**计划里「回退为直接覆盖复制」的兜底——直接覆盖会截断旧文件，等于把批次 1 修掉的数据丢失问题重新引入；覆盖失败由同步流程记为错误（`_record_failure` 写 error 日志 + 失败清单，收尾如实汇报并返回 False，界面显示「同步已停止或失败」），见 §14.2。
+
+## 14. 批次 2 复查整改与启动崩溃修复移植（2027-01-01）
+
+> 依据 `qa/batch2-recheck.md` 的两处必改项，以及 GitHub master（HEAD `8037cef`，修复提交 `c1d4a7f`）里的 `_safe_print` 启动修复。
+> 基准是团队副本现有代码，**未用 master 覆盖任何文件**；master 只作为参考，改动逐处适配。
+
+### 14.1 移植：windowed exe 启动崩溃（`_safe_print`）
+
+**问题**：`console=False` 打包后 `sys.stdout` 是 `None` 或已被关闭的流。`main()` 在 GUI 创建之前打的那几行提示如果走裸 `print`，会抛 `AttributeError` / `ValueError`，进程在建出窗口前就结束 —— 用户看到的是「双击无反应」。
+
+| 位置 | 改动 |
+|---|---|
+| `cleaner.py` `_stdout_usable()` | 新增：`sys.stdout` 为 `None` 或 `write("")` 抛异常时判为不可用 |
+| `cleaner.py` `_safe_print()` | 新增：stdout 可用才 `print`；不可用则降级写 `_logger.info`，`print` 本身失败（如 gbk 控制台编码 ✓/ℹ）也只记 warning，**永不抛** |
+| `cleaner.py` `main()` | 5 处启动提示改走 `_safe_print`：保守模式块（GUI 之前最早的一段）、非管理员块、新版 UI 回退提示、GUI 回退 CLI 提示、无 stdin 提示。`run_cli` / `run_headless` 的 stdout 输出保持 `print`（那是真正的控制台场景，改了会污染 `--scan --json`） |
+
+master 的其余改动**未取**，理由如下：
+
+| master 改动 | 是否取 | 理由 |
+|---|---|---|
+| `cleaner.spec` `runtime_tmpdir='_fm_runtime'` + `dist/启动.bat` 预建目录 | **不取** | 同一提交里的另一个独立故障（"Could not create temporary directory!"）。它依赖新的 exe 启动器先把工作目录切到 exe 所在目录并预建 `_fm_runtime`；团队副本的 `运行.bat` 是**源码运行器**，没有 exe 启动器，单独照搬会让 bootloader 在不可写的当前目录下解析相对路径，反而新增启动失败。属「与本次 print 修复无关且不完整」，故不动 |
+| `cleaner.spec` `*collect_submodules('engine')` | 不取 | master 已拆出 `engine/` 包；团队副本仍是单文件引擎，没有该目录 |
+| 三个 bat 全 ASCII 化 | 不取 | 是 cmd 代码页编码问题，与启动稳定性无关 |
+| master 对 `cleaner.py` 的整体重写（-3673 行） | 不取 | 团队副本保留单文件引擎，无法整文件替换（任务也明确要求不覆盖） |
+
+`_safe_input()` 仍只兜 `RuntimeError / EOFError / KeyboardInterrupt`，未额外捕获「stdout 已关闭时 `input(prompt)` 抛 ValueError」—— 与 master 行为一致，且 windowed exe 下 `sys.stdin` 是 `None`，`_has_stdin()` 会先返回 False，走不到该分支；登记为已知边界，不扩大本次改动范围。
+
+**回归测试**：`tests/test_startup_safe_print.py`（8 条，不依赖真实 GUI）
+1. 静态门禁：AST 检查 `main()` 里不存在裸 `print(` 调用；
+2. 单元层：`_stdout_usable()` 对 `None` / 已关闭流返回 False，`_safe_print()` 不抛且降级写日志，stdout 可用时输出不变；
+3. 端到端：子进程把 `sys.stdout` 换成已关闭的流后跑 `main()`（非管理员分支 / 保守模式分支各一条），要求退出码 0。
+
+**先红后绿**：同一份测试对 `ec82cff`（修前）→ `FAILED (failures=4, errors=4)`，其中端到端用例报在 `cleaner.py:7380 print("=" * 60)` 的 `ValueError: I/O operation on closed file`；对修后代码 → `OK`。
+
+### 14.2 整改：同步复制/更新失败不再静默
+
+`batch2-recheck.md` 第 4 节复现的问题：`copy_file` 失败时同步循环没有 `else` 分支，`sync_one_way` 仍返回 `True` 并打印「同步完成。执行操作数: 0」，目标文件其实不存在。
+
+| 位置 | 改动 |
+|---|---|
+| `file_sync.py` `_record_failure()` | 记录失败项（路径/操作/原因）并写 `error` 日志 |
+| `file_sync.py` `_finish_report()` | 收尾统一汇报：有失败项时打印「同步完成。但有 N 项失败(成功 M 项)：…」并**返回 False**，让界面显示「同步已停止或失败」而不是「同步完成」 |
+| `file_sync.py` `sync_one_way` | 复制 / 更新的 `if copy_file(...)` 各补 `else` 记账；收尾改走 `_finish_report(operations, "同步完成。")`；开头重置 `_failures` |
+| `file_sync.py` `sync_two_way` | A→B / B→A 的复制、更新共 4 处补 `else` 记账；收尾同样走 `_finish_report`；开头重置 `_failures` |
+
+删除失败不另设 else：`_delete_path` 失败已由 `ui/pages/folder_sync.py:1066` 记 warning 并提示，不属于静默路径。UI 侧无需改动（`_on_done(ok=False)` 已经提示「同步已停止或失败」）。
+
+**回归测试**：`tests/engine/test_sync_failure_report.py`（5 条）——复制失败 / 覆盖失败（旧文件保留）/ 双向两侧失败 / 全成功行为不变 / 失败清单不串轮。先红后绿：对修前代码 `FAILED (failures=4, errors=1)`，修后 `OK`。
+
+### 14.3 文档更正
+
+| 位置 | 更正 |
+|---|---|
+| §13.1 | 补 `tests/ui/test_clean_session_flow.py`(3) —— 之前漏记，导致用例数少 3 |
+| §13.3 | `Ran 84 tests` → `Ran 87 tests`（含 `tests/ui` 3 条），按实测更新 |
+| §13.4 末条 | 「覆盖失败交由同步流程记为错误并在界面提示」由**声明**改为**事实**：写明经 `_record_failure` + `_finish_report` 落地，返回 False、界面显示失败，并指向 §14.2 |
+| 本节 | 新增启动修复与同步整改记录 |
+
+### 14.4 验收（Linux 沙箱实测）
+
+```
+python -m unittest discover -s tests -t .   # Ran 100 tests ... OK
+                                            #   87(批次 2 收口) + 8(启动 safe_print) + 5(同步失败汇报)
+git ls-files dist/                          # 0 行(构建产物不入库)
+git check-ignore -v dist/foo.exe            # .gitignore:21:dist/*.exe
+```
+
+### 14.5 未验证项（只能在 Windows 10/11 验证）
+
+1. `console=False` 打包产物双击启动：非管理员 / 保守模式两条提示不再中断进程（沙箱只能用「已关闭 stdout + 子进程」等价复现，不能替代真实 windowed exe）；
+2. PyInstaller 产物同步覆盖被占用目标文件时，`_failures` 文案与进度条收尾在界面上的实际观感（逻辑层已用打桩 `copy_file` 覆盖）；
+3. master 未取的 `runtime_tmpdir` 一项：团队副本当前 spec 仍为 `None`，若在安全软件重定向 `%TEMP%` 的机器上出现 "Could not create temporary directory!"，需另行评估（本轮未改）。
