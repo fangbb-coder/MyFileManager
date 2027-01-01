@@ -32,6 +32,7 @@ class SyncEngine:
         self._sync_log: List[str] = []
         self._current_file = ""
         self._scan_errors: List[Dict[str, str]] = []   # 上次扫描失败项(含原因)
+        self._failures: List[Dict[str, str]] = []      # 上次执行的失败操作(复制/更新/删除)
         self._log_file_handle: Optional[Any] = None
         self._log_file_path = ""  # 不额外写 log.txt，日志统一由主程序日志系统处理
         self._progress_callback: Optional[callable] = None
@@ -186,6 +187,31 @@ class SyncEngine:
         
         return not self._stop_requested
     
+    def _record_failure(self, rel_path: str, op: str, reason: str) -> None:
+        """记录一次失败的同步操作:写 error 日志 + 计入失败清单。
+
+        复制/更新失败不能静默 —— 否则界面上会显示「同步完成」而文件其实没过去。
+        """
+        self._failures.append({"path": rel_path, "op": op, "reason": reason})
+        self._log_message(f"{op}失败: {rel_path}({reason})", "error")
+
+    def _finish_report(self, operations: int, done_text: str) -> bool:
+        """收尾:有失败项就如实汇报并返回 False,让界面显示「失败」而不是「完成」。"""
+        self._current_file = ""
+        self._processed_files = self._total_files
+        self._notify_progress()
+        if self._failures:
+            shown = "、".join(item["path"] for item in self._failures[:5])
+            more = f" 等 {len(self._failures)} 项" if len(self._failures) > 5 else ""
+            self._log_message(
+                f"{done_text}但有 {len(self._failures)} 项失败(成功 {operations} 项):"
+                f"{shown}{more}",
+                "error",
+            )
+            return False
+        self._log_message(f"{done_text}执行操作数: {operations}")
+        return True
+
     def _scan_files(self, root_dir: str, ignore_patterns: Optional[List[str]] = None,
                     compute_hash: bool = False) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, str]]]:
         """扫描目录中的所有文件。
@@ -290,6 +316,7 @@ class SyncEngine:
             self._processed_files = 0
             self._sync_log = []
             self._scan_errors = []
+            self._failures = []
 
             # 源目录必须存在且是目录:否则「源端 0 个文件」会被当成
             # 「目标端全部多余」,sync_delete 会把目标目录清空(数据丢失)。
@@ -341,6 +368,8 @@ class SyncEngine:
                     self._current_file = rel_path
                     if copy_file(source_info['path'], dest_path):
                         operations += 1
+                    else:
+                        self._record_failure(rel_path, "复制", "写入目标失败(被占用或无权限)")
                 else:
                     # 文件存在，检查是否需要更新
                     dest_info = dest_files[rel_path]
@@ -349,6 +378,8 @@ class SyncEngine:
                         self._current_file = rel_path
                         if copy_file(source_info['path'], dest_path, overwrite=True):
                             operations += 1
+                        else:
+                            self._record_failure(rel_path, "更新", "覆盖失败(旧文件已保留)")
                 
                 self._processed_files += 1
                 self._notify_progress()
@@ -415,11 +446,7 @@ class SyncEngine:
                         if self._delete_path(dest_dir_path, True):
                             operations += 1
             
-            self._current_file = ""
-            self._processed_files = self._total_files
-            self._notify_progress()
-            self._log_message(f"同步完成。执行操作数: {operations}")
-            return True
+            return self._finish_report(operations, "同步完成。")
             
         except Exception as e:
             self._log_message(f"同步过程中发生错误: {str(e)}", "error")
@@ -445,6 +472,7 @@ class SyncEngine:
             self._processed_files = 0
             self._sync_log = []
             self._scan_errors = []
+            self._failures = []
 
             for side, path in (("A", dir_a), ("B", dir_b)):
                 if not os.path.isdir(path):
@@ -497,6 +525,8 @@ class SyncEngine:
                     self._current_file = f"A→B: {rel_path}"
                     if copy_file(info_a['path'], dest_path):
                         operations += 1
+                    else:
+                        self._record_failure(f"A→B: {rel_path}", "复制", "写入目标失败(被占用或无权限)")
                 else:
                     # 两边都有，检查是否需要更新
                     info_b = files_b[rel_path]
@@ -507,6 +537,8 @@ class SyncEngine:
                         self._current_file = f"A→B: {rel_path}"
                         if copy_file(info_a['path'], dest_path, overwrite=True):
                             operations += 1
+                        else:
+                            self._record_failure(f"A→B: {rel_path}", "更新", "覆盖失败(旧文件已保留)")
                     elif info_b['mtime'] > info_a['mtime']:
                         # B较新，需要在B→A同步时处理
                         pass
@@ -530,6 +562,8 @@ class SyncEngine:
                     self._current_file = f"B→A: {rel_path}"
                     if copy_file(info_b['path'], dest_path):
                         operations += 1
+                    else:
+                        self._record_failure(f"B→A: {rel_path}", "复制", "写入目标失败(被占用或无权限)")
                 else:
                     # 两边都有，检查是否需要更新
                     info_a = files_a[rel_path]
@@ -540,6 +574,8 @@ class SyncEngine:
                         self._current_file = f"B→A: {rel_path}"
                         if copy_file(info_b['path'], dest_path, overwrite=True):
                             operations += 1
+                        else:
+                            self._record_failure(f"B→A: {rel_path}", "更新", "覆盖失败(旧文件已保留)")
                 
                 self._processed_files += 1
                 self._notify_progress()
@@ -583,11 +619,7 @@ class SyncEngine:
                 if len(conflicts) > 10:
                     self._log_message(f"... 还有{len(conflicts) - 10}个冲突文件", "warning")
             
-            self._current_file = ""
-            self._processed_files = self._total_files
-            self._notify_progress()
-            self._log_message(f"双向同步完成。共执行 {operations} 个操作")
-            return True
+            return self._finish_report(operations, "双向同步完成。")
             
         except Exception as e:
             self._log_message(f"双向同步过程中发生错误: {str(e)}", "error")
