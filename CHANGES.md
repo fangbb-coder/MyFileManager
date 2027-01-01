@@ -404,8 +404,8 @@ Linux 侧只验证「字符串归一化后被判定为系统目录」这一可�
 | `cleaner.py` | ① 新增 `CleanSession` + `prepare_clean_session()`：白名单只读一次、目标级筛选（非系统盘 command 项 / 保守模式 / 非管理员系统级高级项）、advanced 门禁、还原点硬约束，全部收在一处；② `Cleaner.__init__` 缺 `whitelist` 抛 `ValueError`，并新增 `policy` / `dry_run` 参数，`_delete_one` / `clean_wild_temp` 走 `delete_path(mode=..., dry_run=...)`；③ `delete_path` / `delete_paths` 增加 `dry_run` 透传；④ `CleanerTab._on_clean` 改为装配会话 + `_confirm_clean_session`（汇总确认）/`_confirm_advanced_targets`（逐项确认+还原点承诺）两个回调；⑤ `run_cli` 选项 1 默认只清非高级项；⑥ CLI 新增 `--policy` / `--dry-run` / `--allow-advanced`，`--json --dry-run` 输出 `would_delete`；⑦ `Card(tk.Frame)` 收进 `if TK_AVAILABLE:`，无 tkinter 时提供 `tk/messagebox` 占位（无 tkinter 可 `import cleaner` 并跑 `--scan --json`） |
 | `file_sync.py` | `sync_one_way` / `sync_two_way` 开头校验源目录；`_scan_files` 返回 `(files, errors)`（`get_file_info` 失败、`os.walk` 报错都记录）；errors 非空禁止 `sync_delete`（one_way 跳过删除、two_way 跳过差异判定）；`compare_directories` 同步解包；删除仍只经 `cleaner.delete_path` |
 | `fm_utils.py` | 无改动（`copy_file` 自批次 1 起已是「临时文件 + `os.replace`」原子实现，本次仅补用例） |
-| `tests/engine/` | 新增 `test_prepare_session.py`(25)、`test_sync_guard.py`(5)、`test_copy_atomic.py`(3) |
-| `tests/ui/test_clean_session_flow.py` | 新增(3)：`CleanerTab._on_clean` 的会话装配（假 Tk / 假线程，不启 mainloop） |
+| `tests/engine_tests/` | 新增 `test_prepare_session.py`(25)、`test_sync_guard.py`(5)、`test_copy_atomic.py`(3)（目录原为 `tests/engine/`，§16.1 更名） |
+| `tests/ui_tests/test_clean_session_flow.py` | 新增(3)：`CleanerTab._on_clean` 的会话装配（假 Tk / 假线程，不启 mainloop）（目录原为 `tests/ui/`，§16.1 更名） |
 | `tests/static/test_engine_import.py` | 新增：屏蔽 tkinter 后 `import cleaner` 与 `--scan --json` 必须成功 |
 | `tests/test_functional.py`、`tests/test_p0_fixes.py` | 旧脚本的 `Cleaner(...)` 构造补 `whitelist`（构造契约变更的必然结果） |
 | `README.md` | 命令行章节补 `--policy` / `--allow-advanced` / `--dry-run` 与迁移说明 |
@@ -588,10 +588,10 @@ ttk 样式名（`"WC.Treeview"` 等 16 处字符串）**保持原样**：`make_s
 | 位置 | 调整 |
 |---|---|
 | `tests/test_p0_fixes.py` | 档案状态/删除策略/回收站替身/回收站等待超时的打桩改到 `engine.targets` / `engine.winapi` / `ui.pages.junk_files`；`_DELETE_MODE` 状态注入同步搬家 |
-| `tests/engine/test_prepare_session.py` | `load_whitelist`/`profile_conservative`/`is_admin`/`create_restore_point`/`_safe_input`/`Scanner`/`Cleaner` 打桩改到 `engine.targets`/`engine.winapi`/`engine.cli` |
-| `tests/ui/test_clean_session_flow.py` | `messagebox`/`threading`/`get_delete_mode`/`Cleaner` 打桩改到 `ui.pages.junk_files` |
+| `tests/engine_tests/test_prepare_session.py` | `load_whitelist`/`profile_conservative`/`is_admin`/`create_restore_point`/`_safe_input`/`Scanner`/`Cleaner` 打桩改到 `engine.targets`/`engine.winapi`/`engine.cli` |
+| `tests/ui_tests/test_clean_session_flow.py` | `messagebox`/`threading`/`get_delete_mode`/`Cleaner` 打桩改到 `ui.pages.junk_files` |
 | `tests/static/test_single_delete_entry.py` | 扫描范围补 `engine/`，白名单键跟随文件搬移（否则该门禁会因「扫不到删除调用」而静默失效） |
-| `tests/{test_machine_profile,test_functional,test_all,research_smoke}.py` | 修正 `sys.path` 顺序：把仓库根放在 `tests/` 之前，避免 `tests/ui` 遮蔽仓库根的 `ui` 包 |
+| `tests/{test_machine_profile,test_functional,test_all,research_smoke}.py` | 修正 `sys.path` 顺序：把仓库根放在 `tests/` 之前（当时 `tests/ui` 会遮蔽仓库根的 `ui` 包，§16.1 已改名根除） |
 | `tests/test_all.py`（手工主套件） | 静态断言的源码来源改为归属文件（`ui/legacy_app.py` / `ui/pages/*` / `engine/*` 聚合）；`subprocess` / `_APP_DIR` / `input` / `sys` 的打桩改到 `engine.winapi` / `engine.targets` / `engine.cli`（原 `cleaner._APP_DIR` 打桩会写真实 `%APPDATA%`） |
 
 所有断言文本未改动。
@@ -620,3 +620,88 @@ diff base.json new.json                     # 与拆分前输出逐字一致(另
 `cleaner.py` 不再暴露 stdlib 名字（`subprocess` / `sys` / `ctypes` / `Path` 等）。
 旧代码若用 `mock.patch("cleaner.subprocess.run")` 这类按模块属性打桩的写法，现在会得到
 明确的 `AttributeError`（而不是「补丁打空、测试假绿」）；请把打桩目标改到引擎归属模块。
+
+---
+
+## 16. 批次 4 复核整改（M1 + 建议级，2027-01-01）
+
+> 依据 `qa/batch4-recheck.md`。提交链按 fix / test / docs 拆分。
+
+### 16.1 M1（必须修）：测试包名遮蔽产品包
+
+复查结论：`tests/engine/` 与产品包 `engine/` 同名，且 `tests/ui/` 与产品包 `ui/` 同名。
+`python -m unittest discover -s tests`（不带 `-t .`）会用 `tests/` 当 top_level_dir 并插到
+`sys.path` 最前，测试包于是遮蔽产品包。
+
+| 调用方式 | 改前（`60ee489`） | 改后 |
+|---|---|---|
+| `python -m unittest discover -s tests -t .` | 102 tests OK | **105 tests OK** |
+| `python -m unittest discover -s tests` | 29 tests，**3 failures + 15 errors** | **105 tests OK** |
+| `python -c "import sys; sys.path[:0]=['tests','.']; import cleaner"` | `ModuleNotFoundError: No module named 'engine.targets'` | OK |
+
+改动：
+
+1. `tests/engine` → `tests/engine_tests`，`tests/ui` → `tests/ui_tests`（`git mv`，只改目录名，用例内容不动）；
+2. 两个 `__init__.py` 写明改名原因与两种受支持的调用方式；
+3. 三处已失效的 `sys.path` 注释（原理由「避免 tests/ui 遮蔽 ui 包」）改为「直接运行本文件时也要能导入产品包」；
+4. 新增门禁 `tests/static/test_engine_import.py::TestPackageNameGate`：`tests/` 下的包名不得与产品顶层
+   模块/包同名，否则重新引入同名目录会立刻红。
+
+### 16.2 静态门禁补根级脚本（原 `bench_dup.py` 漏检）
+
+- `PRODUCTION_FILES` 补 `bench_dup.py`；新增 `NON_PRODUCTION_FILES`（当前为空）用于显式豁免非生产脚本。
+- 新增 `test_root_scripts_are_all_scanned`：根级 `*.py` 必须全部登记，漏登记即失败（避免门禁再次静默漏检）。
+- 变异验证：往 `bench_dup.py` 注入 `os.remove("x")` → 门禁 `FAILED bench_dup.py:159 _sneaky_cleanup.remove`；
+  往根级新增未登记脚本 → `test_root_scripts_are_all_scanned` FAILED。
+
+### 16.3 `dist` 边界断言不再「无 `.git` 就跳过」
+
+`git archive` 导出、源码 zip 分发、无 `.git` 的 CI 里，原实现会 `skipTest`，等于该断言不存在。
+现在：有 `git` 且能查索引 → 仍用 `git ls-files dist/`；否则退化为文件级判定 ——
+`.gitignore` 必须显式声明 `dist/` 边界，且 `dist/` 内不得出现 `*.py` / `*.pyc`。
+导出树（无 `.git`）实测执行并通过，不再是 skipped。
+
+### 16.4 主题重着色补「白字豁免」正分支用例
+
+`tests/ui_tests/test_recolor_no_tk.py` 新增 `test_button_white_text_is_preserved`：
+桩控件继承垫片的 `recolor.tk.Button`，让 `isinstance(widget, tk.Button)` 为真（此前恒为 False，
+`preserve_button_text=True` 从未被执行），断言：
+
+- 按钮 `fg` / `activeforeground` 的白色**不被映射**；
+- 按钮 `bg` 仍照常重着色（豁免范围不得过宽）；
+- 同样的白字出现在非按钮控件上时**照常映射**。
+
+变异验证：把 `preserve_button_text` 置为恒定 False → 该用例 FAILED；
+让按钮整棵子树跳过重着色 → `BTN_BG` 断言 FAILED。
+
+### 16.5 静态断言按归属文件取源码 + 默认启动路径守卫
+
+- 删除把 10 个文件拼成大字符串的 `_read_cleaner_src()`，改为 `_read_src(relpath)` 逐文件读取，
+  每个断言只读其归属文件：`main()` → `cleaner.py`、`_fix_tcl_tk_paths_for_pyinstaller` → `engine/cli.py`、
+  `is_admin`/`set_dpi_awareness` → `engine/winapi.py`、`disk_bar` → `ui/pages/junk_files.py`、
+  `task_progress` → `ui/legacy_app.py`、`make_styled_styles` → `ui/components/legacy.py`。
+- 顺带修掉一条**静默空转**的断言：`_apply_theme` 已改名为 `_on_theme_change`，原用例用
+  `if apply_theme_match is not None:` 包裹，改名后一直跳过；现在直接断言 `_on_theme_change`
+  内必须调用 `self.log_text.configure`。
+- 跨文件比「定义先后顺序」的断言（`disk_bar_idx < task_progress_idx`）改为各自的归属断言。
+- 给默认启动路径 `ui/app.py` 补两条与 `legacy_app` 等价的守卫：
+  `test_new_app_build_methods_called_in_init`（类内 `_build_shell` / `_bind_keys` 都必须在 `__init__` 调用）
+  与 `test_new_app_pages_cover_nav_items`（8 个导航项都要有 `_ensure_page` 分支与 `PAGE_META` 文案，
+  否则新增导航项会静默落到设置页）。
+
+### 16.6 验收（Linux 沙箱实测，CPython 3.13.5）
+
+```
+python -m unittest discover -s tests -t .   # Ran 105 tests ... OK
+python -m unittest discover -s tests        # Ran 105 tests ... OK（改前 29 tests / 3F+15E）
+python tests/test_all.py                    # 70 passed, 4 failed（改前 68/4；4 项失败与基线同为环境限制）
+```
+
+105 = 102（复核基线）+ 1（包名门禁）+ 1（根级脚本覆盖）+ 1（recolor 白字正分支）；
+`tests/test_all.py` 70 = 68 + 2（新骨架守卫）。
+
+### 16.7 未验证项（需 Windows 实机）
+
+- 改名与门禁都与平台无关，Linux 结论可直接沿用；
+- 但「双主题切换下主/危险按钮白字仍为白色」只在桩上验证了判定逻辑，真实 `tk.Button` 渲染仍需 Windows 实机确认
+  （沿用 §8-B 清单第 5、6 项）。

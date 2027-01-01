@@ -384,11 +384,23 @@ C盘清理工具/
 │   ├── test_folder_compare.py   # 同步与复制测试
 │   ├── test_dir_compare.py      # 目录树比较 / 内容 diff 测试
 │   ├── test_p0_fixes.py         # P0 回归(unittest):删除入口 / 变量展开 / 回收站等待
+│   ├── engine_tests/            # 纯引擎用例(无 tkinter / 无 Win32,Linux 必跑)
+│   ├── ui_tests/                # 界面逻辑用例(假 core / 假 Tk,不启 mainloop)
 │   └── static/test_single_delete_entry.py  # AST 门禁:入口外不许出现删除调用
+│   └── static/test_engine_import.py        # 无 tkinter 导入门禁 + 测试包名门禁
 │   └── test_utils.py, mocks.py
 └── dist/
     └── 文件管理大师V1.0.exe    # 打包好的单文件 exe
 ```
+
+> 测试子目录刻意不叫 `engine/` / `ui/`(加 `_tests` 后缀):产品包同名时,
+> `python -m unittest discover -s tests` 会把测试目录插到 `sys.path` 最前,
+> 反过来遮蔽产品包。下面两种调用都受支持:
+>
+> ```powershell
+> python -m unittest discover -s tests -t .
+> python -m unittest discover -s tests
+> ```
 
 ### 重新打包
 
