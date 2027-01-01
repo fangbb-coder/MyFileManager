@@ -26,6 +26,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import cleaner
+from engine import cli as engine_cli
 from engine import targets as engine_targets
 from engine import winapi as engine_winapi
 
@@ -265,10 +266,10 @@ class RunCliOptionOneTests(unittest.TestCase):
                 return {"removed": 0, "freed": 0, "errors": 0, "skipped": 0}
 
         answers = iter(["1", "n", "y"])
-        with mock.patch.object(cleaner, "_safe_input",
+        with mock.patch.object(engine_cli, "_safe_input",
                                side_effect=lambda *a, **kw: next(answers)), \
-             mock.patch.object(cleaner, "Scanner", _FakeScanner), \
-             mock.patch.object(cleaner, "Cleaner", _FakeCleaner), \
+             mock.patch.object(engine_cli, "Scanner", _FakeScanner), \
+             mock.patch.object(engine_cli, "Cleaner", _FakeCleaner), \
              contextlib.redirect_stdout(io.StringIO()):
             cleaner.run_cli()
 
@@ -321,7 +322,7 @@ class CliFlagTests(unittest.TestCase):
             asked["n"] += 1
             return "n"
 
-        with mock.patch.object(cleaner, "_safe_input", side_effect=_answer), \
+        with mock.patch.object(engine_cli, "_safe_input", side_effect=_answer), \
              contextlib.redirect_stdout(io.StringIO()):
             rc = cleaner._run_headless_inner(
                 ["--clean", "--ids", self.fake_id, "--policy", "purge"], False)
@@ -334,7 +335,7 @@ class CliFlagTests(unittest.TestCase):
         victim.write_bytes(b"x" * 1024)
         mtime_before = victim.stat().st_mtime_ns
         buf, redirect = _capture()
-        with mock.patch.object(cleaner, "Cleaner",
+        with mock.patch.object(engine_cli, "Cleaner",
                                side_effect=AssertionError("dry-run 不应执行删除")), \
              redirect:
             rc = cleaner._run_headless_inner(
