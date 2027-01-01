@@ -526,7 +526,7 @@ def test_create_restore_point_uses_encoded_command(r):
         captured["cmd"] = cmd
         return fake_proc
 
-    with mock.patch("cleaner.subprocess.run", side_effect=_fake_run):
+    with mock.patch("engine.winapi.subprocess.run", side_effect=_fake_run):
         ok = create_restore_point("my-test")
     assert ok is True
     cmd = captured["cmd"]
@@ -556,7 +556,7 @@ def test_create_restore_point_description_sanitized(r):
 
     # 尝试注入:Stop-Process -Force ; 第二个语句 Restart-Computer
     nasty = "evil'; Stop-Process -Force; Restart-Computer; '"
-    with mock.patch("cleaner.subprocess.run", side_effect=_fake_run):
+    with mock.patch("engine.winapi.subprocess.run", side_effect=_fake_run):
         create_restore_point(nasty)
     encoded = captured["cmd"][captured["cmd"].index("-EncodedCommand") + 1]
     decoded = base64.b64decode(encoded).decode("utf-16-le")
@@ -746,7 +746,7 @@ def test_legacy_migration_helper(r):
             if p.exists():
                 p.unlink()
         with mock.patch.dict(os.environ, {"APPDATA": str(fake_appdata)}):
-            with mock.patch("cleaner._APP_DIR", new_dir):
+            with mock.patch("engine.targets._APP_DIR", new_dir):
                 _migrate_legacy_appdata()
         # 新目录应出现 whitelist.json + config.json
         assert (new_dir / "whitelist.json").exists(), "whitelist.json 未迁移"
@@ -769,19 +769,19 @@ def test_safe_input_handles_no_stdin(r):
     RuntimeError: input(): lost sys.stdin。_safe_input 必须兜底。
     """
     # 路径 1:input() 抛 RuntimeError → 返回 default
-    with mock.patch("cleaner.input", side_effect=RuntimeError("input(): lost sys.stdin")):
+    with mock.patch("engine.cli.input", side_effect=RuntimeError("input(): lost sys.stdin")):
         out = _safe_input("> ", "fallback1")
         assert out == "fallback1", f"path1 期望 fallback1,实际 {out!r}"
     # 路径 2:input() 抛 EOFError → 返回 default
-    with mock.patch("cleaner.input", side_effect=EOFError):
+    with mock.patch("engine.cli.input", side_effect=EOFError):
         out = _safe_input("> ", "fallback2")
         assert out == "fallback2", f"path2 期望 fallback2,实际 {out!r}"
     # 路径 3:input() 抛 KeyboardInterrupt → 返回 default
-    with mock.patch("cleaner.input", side_effect=KeyboardInterrupt):
+    with mock.patch("engine.cli.input", side_effect=KeyboardInterrupt):
         out = _safe_input("> ", "fallback3")
         assert out == "fallback3", f"path3 期望 fallback3,实际 {out!r}"
     # 路径 4:用户正常输入 → 原样返回
-    with mock.patch("cleaner.input", return_value="hello"):
+    with mock.patch("engine.cli.input", return_value="hello"):
         out = _safe_input("> ", "x")
         assert out == "hello", f"path4 期望 hello,实际 {out!r}"
     print("  PASS  _safe_input 兜底 RuntimeError/EOFError/KeyboardInterrupt")
@@ -790,20 +790,20 @@ def test_safe_input_handles_no_stdin(r):
 def test_has_stdin_detection(r):
     """_has_stdin 检测 stdin 是否可用(GUI 子系统 / pipe 关闭均视为不可用)。"""
     # 路径 1:stdin=None → 不可用
-    with mock.patch("cleaner.sys") as fake_sys:
+    with mock.patch("engine.cli.sys") as fake_sys:
         fake_sys.stdin = None
         assert _has_stdin() is False
     # 路径 2:stdin 没有 isatty(像 pipe 文件) → 不可用
     class FakeStdinNoIsatty:
         pass  # 没有 isatty 属性
-    with mock.patch("cleaner.sys") as fake_sys:
+    with mock.patch("engine.cli.sys") as fake_sys:
         fake_sys.stdin = FakeStdinNoIsatty()
         assert _has_stdin() is False
     # 路径 3:stdin 有 isatty → 可用
     class FakeStdinOk:
         def isatty(self):
             return True
-    with mock.patch("cleaner.sys") as fake_sys:
+    with mock.patch("engine.cli.sys") as fake_sys:
         fake_sys.stdin = FakeStdinOk()
         assert _has_stdin() is True
     print("  PASS  _has_stdin 识别 None / 无 isatty / 正常 stdin")
@@ -817,8 +817,8 @@ def test_run_cli_no_stdin_safe(r):
     """
     import io
     # 关键:用 mock 替换 builtin input + 把 sys.stdin 设为 None
-    with mock.patch("cleaner.sys") as fake_sys, \
-         mock.patch("cleaner.input", side_effect=RuntimeError("input(): lost sys.stdin")):
+    with mock.patch("engine.cli.sys") as fake_sys, \
+         mock.patch("engine.cli.input", side_effect=RuntimeError("input(): lost sys.stdin")):
         fake_sys.stdin = None
         # run_cli 默认 choice='q'(来自 _safe_input 的 default),静默退出
         # 不应该抛任何异常
@@ -894,7 +894,7 @@ def test_main_gui_fallback_logs_traceback(r):
     1) except 块里有 _logger.error("GUI 启动失败:"...)
     2) except 块后有 if not _has_stdin() → sys.exit(1) 兜底
     """
-    src = Path(__file__).parent.parent.joinpath("cleaner.py").read_text(encoding="utf-8")
+    src = (_REPO_ROOT / "cleaner.py").read_text(encoding="utf-8")
     # 1. 验证 except 块写 _logger.error
     assert 'except Exception as e' in src, "缺 except Exception 块"
     # 找到 main() 函数内的 except 块
@@ -939,7 +939,7 @@ def test_status_lbl_initialized(r):
     `self._build_status_bar()` 调用,导致 status_lbl 属性永远不存在,
     CleanerTab._refresh_disk → _set_status 时 AttributeError。
     """
-    src = Path(__file__).parent.parent.joinpath("cleaner.py").read_text(encoding="utf-8")
+    src = _LEGACY_WINDOW_SRC
     # 1. grep 验证 __init__ 中有 _build_status_bar 调用
     # 找到 class MainWindow 范围
     cls_start = src.find("class MainWindow:")
@@ -977,7 +977,7 @@ def test_set_status_no_attributeerror(r):
     通过 grep 验证:任何 _set_status / set_status 路径访问的 self.X 属性,
     都在 _build_status_bar 或其他 _build_X 中有创建。
     """
-    src = Path(__file__).parent.parent.joinpath("cleaner.py").read_text(encoding="utf-8")
+    src = _LEGACY_WINDOW_SRC
     # _set_status 方法访问的属性
     set_status = re.search(r"def _set_status\(self[^)]*\):(.*?)(?=\n    def |\nclass )",
                            src, re.DOTALL)
@@ -1009,7 +1009,7 @@ def test_build_status_bar_called_in_init(r):
     这个测试是 task-fix-status-lbl 的核心验收点 — 防止以后再次
     误删调用。
     """
-    src = Path(__file__).parent.parent.joinpath("cleaner.py").read_text(encoding="utf-8")
+    src = _LEGACY_WINDOW_SRC
     # 提取 MainWindow.__init__ 函数体
     init_match = re.search(
         r"class MainWindow:\s*\n\s*def __init__\(self\):(.*?)(?=\n    def |\nclass )",
@@ -1107,7 +1107,7 @@ def test_responsive_layout(r):
     主要靠 root 4 行 grid_rowconfigure(0=固定标题/1=固定进度条/2=Notebook 主区/3=日志)
     实现。
     """
-    src = Path(__file__).parent.parent.joinpath("cleaner.py").read_text(encoding="utf-8")
+    src = _LEGACY_WINDOW_SRC
     # 1. root.rowconfigure ≥4 行
     rowcfg = len(re.findall(r"self\.root\.rowconfigure\(", src))
     assert rowcfg >= 4, f"root.rowconfigure 应 ≥4,实际 {rowcfg}"
@@ -1131,7 +1131,8 @@ def test_tab_key_widgets_fill_both(r):
     - CleanerTab: list_card(L3114) + canvas/canvas_inner
     - BigFilesTab / FolderSizeTab / DuplicateTab: result_card + tree + scroll
     """
-    src = Path(__file__).parent.parent.joinpath("cleaner.py").read_text(encoding="utf-8")
+    # 4 个 Tab 的实装在 ui/pages/ 下,日志区在旧版主窗口(ui/legacy_app.py)
+    src = _TABS_SRC + "\n" + _LEGACY_WINDOW_SRC
     # 找 4 个 Tab 的关键 fill=BOTH, expand=True 组合出现次数
     # CleanerTab.list_card / BigFilesTab.result_card / FolderSizeTab.result_card / DuplicateTab.result_card
     fill_both_expand = len(re.findall(r"\.pack\(fill=tk\.BOTH,\s*expand=True", src))
@@ -1198,11 +1199,34 @@ def test_hash_steps_50_elimination(r):
 
 # ===================== UI 调整(task-ui-adjust)测试 =====================
 
-_CLEANER_SRC = Path(__file__).parent.parent / "cleaner.py"
+_REPO_ROOT = Path(__file__).parent.parent
+_CLEANER_SRC = _REPO_ROOT / "cleaner.py"
+
+# 批次 4 engine 拆分:原先都写在 cleaner.py 里的代码,现在分布在下列文件。
+# 静态断言按「归属文件」取源码,_LEGACY_WINDOW_SRC / _TABS_SRC 用于需要精确计数的断言。
+_LEGACY_WINDOW_SRC = (_REPO_ROOT / "ui" / "legacy_app.py").read_text(encoding="utf-8")
+_TABS_SRC = "\n".join(
+    (_REPO_ROOT / "ui" / "pages" / name).read_text(encoding="utf-8")
+    for name in ("junk_files.py", "large_files.py", "folder_size.py",
+                 "duplicate_files.py")
+)
 
 
 def _read_cleaner_src() -> str:
-    return _CLEANER_SRC.read_text(encoding="utf-8")
+    """原 cleaner.py 的内容(现分布在 cleaner.py / engine/ / ui 的旧实现文件)。
+
+    刻意不并入 ui/app.py、ui/components/{progress,sidebar,...}.py 等新骨架,
+    否则「Progressbar 恰为 2 个」这类精确计数断言会被新骨架的创建点污染。
+    """
+    parts = [(_REPO_ROOT / "cleaner.py").read_text(encoding="utf-8")]
+    parts += [q.read_text(encoding="utf-8")
+              for q in sorted((_REPO_ROOT / "engine").glob("*.py"))]
+    for rel in ("ui/components/legacy.py", "ui/theme/palette.py",
+                "ui/pages/junk_files.py", "ui/pages/large_files.py",
+                "ui/pages/folder_size.py", "ui/pages/duplicate_files.py",
+                "ui/legacy_app.py"):
+        parts.append((_REPO_ROOT / rel).read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 
 def test_ui_progress_bars_dual_purpose(r):

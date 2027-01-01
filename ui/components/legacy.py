@@ -11,16 +11,8 @@
 import os
 from pathlib import Path
 
-from engine.fs_ops import _SYSTEM_DRIVE, normalize_drive
+from engine.targets import _SYSTEM_DRIVE, normalize_drive
 from ui.theme import palette
-
-TK_AVAILABLE = True
-try:
-    import tkinter as tk
-    from tkinter import ttk, messagebox, scrolledtext, filedialog
-except ImportError:   # pragma: no cover - 无 tkinter 环境(gate 测试覆盖)
-    TK_AVAILABLE = False
-    tk = ttk = messagebox = scrolledtext = filedialog = None
 
 
 # ====================== 微信风格 UI 组件 ======================
@@ -94,7 +86,7 @@ def make_styled_styles():
 
     # Treeview(列表)
     style.configure(
-        "palette.WC.Treeview",
+        "WC.Treeview",
         background=palette.WC.CARD,
         fieldbackground=palette.WC.CARD,
         foreground=palette.WC.TEXT,
@@ -103,7 +95,7 @@ def make_styled_styles():
         borderwidth=0,
     )
     style.configure(
-        "palette.WC.Treeview.Heading",
+        "WC.Treeview.Heading",
         background=palette.WC.TAB_BG,
         foreground=palette.WC.TEXT,
         font=("Microsoft YaHei UI", 10, "bold"),
@@ -112,24 +104,24 @@ def make_styled_styles():
         padding=(8, 6),
     )
     style.map(
-        "palette.WC.Treeview",
+        "WC.Treeview",
         background=[("selected", palette.WC.SEL_BG)],
         foreground=[("selected", palette.WC.TEXT)],
     )
     style.map(
-        "palette.WC.Treeview.Heading",
+        "WC.Treeview.Heading",
         background=[("active", palette.WC.BORDER)],
     )
 
     # Notebook(tabs) - 用普通 ttk.Notebook 但锁死 padding,不让选中变小
     style.configure(
-        "palette.WC.TNotebook",
+        "WC.TNotebook",
         background=palette.WC.BG,
         borderwidth=0,
         tabposition="n",
     )
     style.configure(
-        "palette.WC.TNotebook.Tab",
+        "WC.TNotebook.Tab",
         background=palette.WC.BG,
         foreground=palette.WC.TEXT2,
         font=("Microsoft YaHei UI", 11),
@@ -139,7 +131,7 @@ def make_styled_styles():
     )
     # 强制 selected/active 时所有属性都跟未选中一致(关键!)
     style.map(
-        "palette.WC.TNotebook.Tab",
+        "WC.TNotebook.Tab",
         background=[("selected", palette.WC.BG), ("active", palette.WC.BG), ("!selected", palette.WC.BG)],
         foreground=[("selected", palette.WC.GREEN), ("active", palette.WC.TEXT2), ("!selected", palette.WC.TEXT2)],
         padding=[("selected", (24, 12)), ("active", (24, 12)), ("!selected", (24, 12))],
@@ -150,7 +142,7 @@ def make_styled_styles():
 
     # Progressbar
     style.configure(
-        "palette.WC.Horizontal.TProgressbar",
+        "WC.Horizontal.TProgressbar",
         troughcolor=palette.WC.BORDER_LIGHT,
         background=palette.WC.GREEN,
         borderwidth=0,
@@ -159,7 +151,7 @@ def make_styled_styles():
 
     # Combobox
     style.configure(
-        "palette.WC.TCombobox",
+        "WC.TCombobox",
         fieldbackground=palette.WC.ENTRY_BG,
         background=palette.WC.CARD,
         foreground=palette.WC.TEXT,
@@ -172,7 +164,7 @@ def make_styled_styles():
         padding=(8, 5),
     )
     style.map(
-        "palette.WC.TCombobox",
+        "WC.TCombobox",
         fieldbackground=[("readonly", palette.WC.ENTRY_BG)],
         selectbackground=[("readonly", palette.WC.ENTRY_BG)],
         selectforeground=[("readonly", palette.WC.TEXT)],
@@ -209,7 +201,7 @@ def wechat_optionmenu(parent, variable, values, width=8, **kw):
     )
 
     def _refresh_theme():
-        """主题切换后按新 palette.WC 重设配色(含下拉菜单本身)。"""
+        """主题切换后按新 WC 重设配色(含下拉菜单本身)。"""
         try:
             om.config(
                 bg=palette.WC.CARD, fg=palette.WC.TEXT,

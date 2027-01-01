@@ -70,7 +70,7 @@ class MainWindow:
         self._build_top_progress()
 
         # 中间:Notebook(row=2, 主伸缩区, sticky=NSEW)
-        self.notebook = ttk.Notebook(self.root, style="palette.WC.TNotebook")
+        self.notebook = ttk.Notebook(self.root, style="WC.TNotebook")
         self.notebook.grid(row=2, column=0, sticky="nsew", padx=12, pady=(4, 4))
 
         # 底部:日志 + 状态文字(row=3, sticky=NSEW)
@@ -220,7 +220,7 @@ class MainWindow:
             pass
 
     def _toggle_theme(self):
-        if palette.CURRENT_THEME is palette._LightTheme:
+        if palette.CURRENT_THEME is _LightTheme:
             palette.apply_theme(palette._DarkTheme)
             self.theme_btn.config(text="☀️")
             self._save_theme_pref("dark")
@@ -291,7 +291,7 @@ class MainWindow:
         self.task_progress_pct.pack(side=tk.RIGHT, padx=(0, 6))
         self.task_progress = ttk.Progressbar(
             frm, maximum=100, value=0, mode="determinate",
-            style="palette.WC.Horizontal.TProgressbar", length=240,
+            style="WC.Horizontal.TProgressbar", length=240,
         )
         self.task_progress.pack(side=tk.RIGHT)
 

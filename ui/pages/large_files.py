@@ -105,7 +105,7 @@ class BigFilesTab:
 
         cols = ("size", "path", "mtime")
         self.tree = ttk.Treeview(result_card.pad_frame, columns=cols, show="headings",
-                                 style="palette.WC.Treeview", selectmode="extended")
+                                 style="WC.Treeview", selectmode="extended")
         self.tree.heading("size", text="大小")
         self.tree.heading("path", text="路径")
         self.tree.heading("mtime", text="修改时间")

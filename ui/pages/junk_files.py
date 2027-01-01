@@ -14,12 +14,12 @@ import time
 import traceback
 
 from engine.cleaner import Cleaner
-from engine.fs_ops import human_size, normalize_drive
+from engine.fs_ops import human_size
 from engine.scanner import Scanner
 from engine.session import prepare_clean_session
 from engine.targets import (
     CLEAN_TARGETS, Level, _SYSTEM_DRIVE, _logger, delete_action_text,
-    get_delete_mode, load_whitelist, save_whitelist,
+    get_delete_mode, load_whitelist, normalize_drive, save_whitelist,
 )
 from engine.winapi import (
     create_restore_point, empty_recycle_bin, get_disk_usage, list_drives,
@@ -106,7 +106,7 @@ class CleanerTab:
                                       bg=palette.WC.CARD, fg=palette.WC.TEXT2, anchor=tk.W)
         self.disk_used_lbl.pack(anchor=tk.W, pady=(2, 6))
         self.disk_bar = ttk.Progressbar(left, maximum=100, value=0, mode="determinate",
-                                        style="palette.WC.Horizontal.TProgressbar")
+                                        style="WC.Horizontal.TProgressbar")
         self.disk_bar.pack(fill=tk.X, pady=(0, 4))
         self.disk_percent_lbl = tk.Label(left, text="使用率: -",
                                          font=("Microsoft YaHei UI", 9),

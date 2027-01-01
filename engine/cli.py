@@ -17,14 +17,14 @@ from datetime import datetime
 
 from engine.analyzer import Analyzer
 from engine.cleaner import Cleaner
-from engine.fs_ops import _SYSTEM_DRIVE, human_size, normalize_drive
+from engine.fs_ops import human_size
 from engine.scanner import Scanner
 from engine.session import prepare_clean_session
 from engine.targets import (
     APP_NAME, APP_VERSION, CLEAN_TARGETS, DELETE_MODES,
     DELETE_MODE_PERMANENT, DELETE_MODE_TRASH, Level, MACHINE_TARGET_IDS,
-    _APP_DIR, _logger, _mp, delete_action_text, profile_conservative,
-    profile_diagnostic, profile_note,
+    _APP_DIR, _SYSTEM_DRIVE, _logger, _mp, delete_action_text,
+    normalize_drive, profile_conservative, profile_diagnostic, profile_note,
 )
 from engine.winapi import get_disk_usage, is_admin
 

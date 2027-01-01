@@ -12,7 +12,6 @@ from pathlib import Path
 
 from engine.fs_ops import (
     delete_path, delete_paths, expand_glob, expand_path, human_size,
-    normalize_drive,
 )
 from engine.scanner import (
     _run_command_target, _scan_app_cache, _scan_keep_newest, _scan_wild_temp,

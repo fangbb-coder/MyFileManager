@@ -83,7 +83,7 @@ class DuplicateTab:
         # 用 Treeview,带组头(用 ¶ 标识)
         cols = ("select", "path", "size")
         self.tree = ttk.Treeview(result_card.pad_frame, columns=cols, show="headings",
-                                 style="palette.WC.Treeview")
+                                 style="WC.Treeview")
         self.tree.heading("select", text="选择")
         self.tree.heading("path", text="路径")
         self.tree.heading("size", text="大小")

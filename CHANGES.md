@@ -573,6 +573,16 @@ git check-ignore -v dist/foo.exe            # .gitignore:21:dist/*.exe
 引擎层不允许 import tkinter，故改为调用可选钩子 `_report_notifier`（默认 `None`），
 由 `cleaner.py` 兼容壳在 tkinter 可用时接到原弹窗实现 —— 经 `python cleaner.py` 启动时行为与拆分前一致。
 
+搬迁时对 UI 模块做过两类**机械改名**，都用 token 级改写（不碰字符串字面量与注释）：
+
+1. `WC` / `CURRENT_THEME` / 主题类 → `palette.<name>`（`CURRENT_THEME` 在 `apply_theme()` 里会被重新绑定，
+   模块级别名会拿到旧值）；
+2. 少数跨模块调用 → `rules.*` / `winapi.*`（模块属性调用，便于按模块打桩）。
+
+ttk 样式名（`"WC.Treeview"` 等 16 处字符串）**保持原样**：`make_styled_styles` 配置的名字
+与 `overview / find_same / folder_sync / components.progress` 请求的名字必须一致，改名会让
+那 4 个未迁移页面静默回落到 ttk 默认外观。
+
 ### 15.5 测试调整（只改指向，不放宽断言）
 
 | 位置 | 调整 |
@@ -582,16 +592,31 @@ git check-ignore -v dist/foo.exe            # .gitignore:21:dist/*.exe
 | `tests/ui/test_clean_session_flow.py` | `messagebox`/`threading`/`get_delete_mode`/`Cleaner` 打桩改到 `ui.pages.junk_files` |
 | `tests/static/test_single_delete_entry.py` | 扫描范围补 `engine/`，白名单键跟随文件搬移（否则该门禁会因「扫不到删除调用」而静默失效） |
 | `tests/{test_machine_profile,test_functional,test_all,research_smoke}.py` | 修正 `sys.path` 顺序：把仓库根放在 `tests/` 之前，避免 `tests/ui` 遮蔽仓库根的 `ui` 包 |
+| `tests/test_all.py`（手工主套件） | 静态断言的源码来源改为归属文件（`ui/legacy_app.py` / `ui/pages/*` / `engine/*` 聚合）；`subprocess` / `_APP_DIR` / `input` / `sys` 的打桩改到 `engine.winapi` / `engine.targets` / `engine.cli`（原 `cleaner._APP_DIR` 打桩会写真实 `%APPDATA%`） |
 
 所有断言文本未改动。
 
 ### 15.6 验收（Linux 沙箱实测）
 
 ```
-python -m unittest discover -s tests -t .   # Ran 100 tests ... OK
+python -m unittest discover -s tests -t .   # Ran 100 tests ... OK（每批都跑）
+python tests/test_all.py                    # 68 passed, 4 failed（与拆分前基线逐项相同）
 grep -rn "tkinter" engine/                  # 仅 docstring 提到,无 import
 python -c "import sys; sys.modules['tkinter']=None; import cleaner"   # OK
+python cleaner.py --scan --json --ids user_temp > new.json
+diff base.json new.json                     # 与拆分前输出逐字一致(另测 --profile / --clean --dry-run --json)
 ```
+
+`tests/test_all.py` 的 4 项失败是 Linux 沙箱环境限制（`ctypes.windll` 缺失 ×2、`get_disk_usage`、
+无 tkinter），拆分前基线同样失败这 4 项；21 项因拆分产生的回归已全部修回：
+静态断言的源码来源改为「归属文件」（`ui/legacy_app.py` / `ui/pages/*` / `engine/*`），
+打桩目标改为 `engine.winapi` / `engine.targets` / `engine.cli`。
 
 拆分前后「非空代码行」逐行比对：仅原模块 docstring 与
 `if TK_AVAILABLE and "--cli" not in sys.argv:` 一行被等价改写，无代码丢失。
+
+### 15.7 兼容壳的已知边界
+
+`cleaner.py` 不再暴露 stdlib 名字（`subprocess` / `sys` / `ctypes` / `Path` 等）。
+旧代码若用 `mock.patch("cleaner.subprocess.run")` 这类按模块属性打桩的写法，现在会得到
+明确的 `AttributeError`（而不是「补丁打空、测试假绿」）；请把打桩目标改到引擎归属模块。
