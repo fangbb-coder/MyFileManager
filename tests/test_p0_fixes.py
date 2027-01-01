@@ -29,6 +29,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cleaner
 import machine_profile as mp
 
+# 批次 4 engine 拆分:实现搬到 engine.targets / engine.fs_ops,
+# 需要打桩的模块级名字(保护档案状态、删除策略状态)改在归属模块上打补丁。
+# 断言一字未改,只跟随符号位置。
+from engine import targets as engine_targets
+
 
 # ====================== 公共工具 ======================
 
@@ -109,7 +114,8 @@ class DeleteEntryTests(_BaseTest):
         self.assertEqual(cleaner.DELETE_MODE_PERMANENT, cleaner.get_delete_mode())
         cleaner.set_delete_mode(cleaner.DELETE_MODE_TRASH)
 
-        source = Path(cleaner.__file__).read_text("utf-8")
+        # 批次 4:删除策略状态与入口随实现搬到 engine,源码门禁改读归属模块。
+        source = (Path(cleaner.__file__).parent / "engine" / "targets.py").read_text("utf-8")
         self.assertNotIn("load_delete_mode_pref", source,
                          "不应再有「启动读配置」的路径")
         self.assertIn("_DELETE_MODE = DELETE_MODE_TRASH", source,
@@ -187,7 +193,7 @@ class DeleteEntryTests(_BaseTest):
     def test_protection_chain_exception_returns_conservative_reason(self):
         """目标级判定整体抛异常时,入口要给出「保守」原因而不是冒泡。"""
         target = _write(self.tmp / "cache" / "c2.bin")
-        with mock.patch.object(cleaner, "is_protected_path",
+        with mock.patch.object(engine_targets, "is_protected_path",
                                side_effect=RuntimeError("boom")):
             reason = cleaner.delete_block_reason(str(target))
         self.assertEqual("保护判定失败(保守)", reason)
@@ -247,9 +253,9 @@ class DeleteEntryTests(_BaseTest):
     def test_null_profile_is_conservative(self):
         """保护档案缺失 → 一律受保护 + 保守模式(标准 §2.2.2)。"""
         target = _write(self.tmp / "cache" / "d.bin")
-        with mock.patch.object(cleaner, "_mp", cleaner._NullProfile()):
+        with mock.patch.object(engine_targets, "_mp", cleaner._NullProfile()):
             self.assertTrue(cleaner.profile_conservative())
-            self.assertTrue(cleaner._mp.is_protected(str(target)))
+            self.assertTrue(engine_targets._mp.is_protected(str(target)))
             res = cleaner.delete_one(target, policy=cleaner.DeletePolicy.PURGE)
         self.assertFalse(res.ok)
         self.assertTrue(target.exists())
@@ -655,17 +661,17 @@ class ProfileValidationTests(unittest.TestCase):
         """E5:缺失与校验失败必须给出不同说明。"""
         self.assertTrue(hasattr(cleaner, "profile_missing"))
         self.assertTrue(hasattr(cleaner, "profile_note"))
-        with mock.patch.object(cleaner, "_PROFILE_LOAD_STATE", "invalid"), \
-                mock.patch.object(cleaner, "_PROFILE_IMPORT_ERROR",
+        with mock.patch.object(engine_targets, "_PROFILE_LOAD_STATE", "invalid"), \
+                mock.patch.object(engine_targets, "_PROFILE_IMPORT_ERROR",
                                   "ValueError: PROTECT_PREFIXES[3]: 含非标准变量"), \
-                mock.patch.object(cleaner, "_mp", cleaner._NullProfile()):
+                mock.patch.object(engine_targets, "_mp", cleaner._NullProfile()):
             note = cleaner.profile_note()
             self.assertIn("校验失败", note)
             self.assertIn("PROTECT_PREFIXES[3]", note)
             self.assertNotIn("未找到", note)
-        with mock.patch.object(cleaner, "_PROFILE_LOAD_STATE", "missing"), \
-                mock.patch.object(cleaner, "_PROFILE_IMPORT_ERROR", ""), \
-                mock.patch.object(cleaner, "_mp", cleaner._NullProfile()):
+        with mock.patch.object(engine_targets, "_PROFILE_LOAD_STATE", "missing"), \
+                mock.patch.object(engine_targets, "_PROFILE_IMPORT_ERROR", ""), \
+                mock.patch.object(engine_targets, "_mp", cleaner._NullProfile()):
             note = cleaner.profile_note()
             self.assertIn("未找到", note)
 
