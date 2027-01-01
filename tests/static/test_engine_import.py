@@ -56,5 +56,29 @@ class EngineImportGate(unittest.TestCase):
         self.assertEqual(["user_temp"], list(payload["results"]))
 
 
+class TestPackageNameGate(unittest.TestCase):
+    """测试包名不得与产品包同名(否则 discover 时互相遮蔽)。
+
+    `python -m unittest discover -s tests` 会用 `tests/` 当 top_level_dir 并把它
+    插到 sys.path 最前,`tests/engine/` 或 `tests/ui/` 这类目录会直接遮蔽产品包,
+    表现为 `import cleaner` 报 `No module named 'engine.targets'`。
+    """
+
+    def test_test_packages_do_not_shadow_product_packages(self):
+        product_names = {path.stem for path in REPO_ROOT.glob("*.py")}
+        product_names |= {
+            path.name for path in REPO_ROOT.iterdir()
+            if path.is_dir() and (path / "__init__.py").exists()
+        }
+        shadowing = [
+            sub.name for sub in (REPO_ROOT / "tests").iterdir()
+            if sub.is_dir() and (sub / "__init__.py").exists()
+            and sub.name in product_names
+        ]
+        self.assertEqual([], shadowing,
+                         "测试包与产品包同名会在 discover 时互相遮蔽,请改名"
+                         f"(如 {', '.join(n + '_tests' for n in shadowing)}): {shadowing}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

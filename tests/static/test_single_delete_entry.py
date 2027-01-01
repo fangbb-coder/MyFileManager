@@ -22,9 +22,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # 否则这条门禁会因为「找不到删除调用」而静默失效。
 PRODUCTION_DIRS = ("engine", "ui")
 PRODUCTION_FILES = (
-    "cleaner.py", "fm_utils.py", "file_sync.py",
+    "cleaner.py", "bench_dup.py", "fm_utils.py", "file_sync.py",
     "dir_compare.py", "machine_profile.py",
 )
+
+# 根级 .py 里明确不属于生产代码的文件(新增此类脚本时登记在此并注明用途,
+# 否则 test_root_scripts_are_all_scanned 会失败 —— 漏登记的脚本等于门禁漏检)。
+NON_PRODUCTION_FILES: tuple[str, ...] = ()
 
 # 删除入口内部的原语白名单:(文件, 所在函数, 被调用的方法名)
 ENTRY_PRIMITIVES = {
@@ -127,20 +131,53 @@ class SingleDeleteEntryGate(unittest.TestCase):
                              f"{relpath} 仍直连回收站 API")
             self.assertNotIn("os.remove(", source, f"{relpath} 仍有入口外删除")
 
+    def test_root_scripts_are_all_scanned(self):
+        """根级 .py 必须全部纳入扫描范围(复核 §4.2:bench_dup.py 曾漏检)。"""
+        root_scripts = {path.name for path in REPO_ROOT.glob("*.py")}
+        covered = set(PRODUCTION_FILES) | set(NON_PRODUCTION_FILES)
+        missing = sorted(root_scripts - covered)
+        self.assertEqual(
+            [], missing,
+            "根级脚本未纳入删除门禁扫描范围(漏登记 = 漏检):"
+            f"{missing}。生产脚本请加进 PRODUCTION_FILES,"
+            "非生产脚本请加进 NON_PRODUCTION_FILES 并注明用途",
+        )
+
     def test_dist_is_not_tracked(self):
-        """E3:打包产物不得入库(dist/ 只随 Release 交付)。"""
+        """E3:打包产物不得入库(dist/ 只随 Release 交付)。
+
+        无 `.git`(源码 zip / `git archive` 导出)时不能直接跳过:改为按
+        `.gitignore` 是否忽略 dist 产物 + `dist/` 是否只有声明过的交付物来判定,
+        否则这条边界断言在分发包里等于不存在。
+        """
         try:
             out = subprocess.run(
                 ["git", "ls-files", "dist/"], cwd=str(REPO_ROOT),
                 capture_output=True, text=True, timeout=30,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            self.skipTest(f"git 不可用,跳过边界断言: {exc}")
-        if out.returncode != 0:
-            self.skipTest("当前目录不是 git 仓库,跳过边界断言")
-        tracked = [line for line in out.stdout.splitlines() if line.strip()]
-        self.assertEqual([], tracked,
-                         "dist/ 不允许纳入版本库:\n  " + "\n  ".join(tracked))
+        except (OSError, subprocess.SubprocessError):
+            out = None
+        if out is not None and out.returncode == 0:
+            tracked = [line for line in out.stdout.splitlines() if line.strip()]
+            self.assertEqual([], tracked,
+                             "dist/ 不允许纳入版本库:\n  " + "\n  ".join(tracked))
+            return
+
+        # 无 git 可用:退化为文件级判定(.gitignore 必须忽略 dist 产物;
+        # dist/ 里不允许出现源码,只允许 .gitkeep / Release 交付的产物说明)
+        gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertRegex(
+            gitignore, r"(?m)^!?dist/",
+            "无 git 时无法查索引,.gitignore 必须显式声明 dist/ 边界",
+        )
+        dist_dir = REPO_ROOT / "dist"
+        if dist_dir.is_dir():
+            stray = sorted(
+                path.name for path in dist_dir.iterdir()
+                if path.suffix in (".py", ".pyc")
+            )
+            self.assertEqual([], stray,
+                             f"dist/ 里不允许出现源码文件: {stray}")
 
     def test_entry_api_present(self):
         """标准 §1.1 要求的数据结构与两个函数必须存在。"""
