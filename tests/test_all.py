@@ -16,7 +16,7 @@ from cleaner import (
     _scan_wild_temp, _scan_for_deletion,
     Analyzer, Scanner, Cleaner,
     CLEAN_TARGETS, APP_NAME, APP_VERSION,
-    safe_remove_dir, _remove_files_concurrent,
+    safe_remove_dir, delete_paths,
     # 新增:覆盖本轮 P0 / 改名 / dataclass 改动
     sanitize_path_prefixes, create_restore_point,
     build_allowed_command, AllowedCommand, Level, Kind, CleanTarget,
@@ -127,7 +127,12 @@ def test_scandir(tmp):
 
 
 def test_concurrent_delete(tmp):
-    """验证并发删除:1000 个文件,8 线程,要全部删掉,结果 >= 期望大小。"""
+    """验证并发批量删除:1000 个文件,8 线程,要全部删掉,体量对得上。
+
+    默认策略是回收站:freed=0,字节计入 recycled;回收站不可用的机器
+    (或强制永久删除)则计入 freed。两种语义都接受,只要求
+    removed==1000 且 freed+recycled==1024000。
+    """
     import time
     d = Path(tmp) / "del"
     d.mkdir()
@@ -138,12 +143,15 @@ def test_concurrent_delete(tmp):
         fp.write_bytes(payload)
         files.append((fp, 1024))
     t0 = time.time()
-    removed, freed = _remove_files_concurrent(files, workers=8)
+    stats = delete_paths([fp for fp, _ in files], workers=8)
     dt = time.time() - t0
-    assert removed == 1000, f"删 {removed},期望 1000"
-    assert freed == 1000 * 1024
+    removed = stats["removed"]
+    released = stats["freed"] + stats["recycled"]
+    assert removed == 1000, f"删 {removed},期望 1000(模式 {stats['mode']})"
+    assert released == 1000 * 1024, \
+        f"释放+回收 {released},期望 {1000 * 1024}(模式 {stats['mode']})"
     assert not any(f.exists() for f, _ in files)
-    print(f"  PASS  并发删 1000 文件 in {dt:.3f}s")
+    print(f"  PASS  并发删 1000 文件 in {dt:.3f}s(模式 {stats['mode']})")
 
 
 def test_safe_remove_dir_parallel(tmp):
@@ -921,7 +929,7 @@ def test_main_dpi_called_at_entry(r):
                           side_effect=lambda: call_log.append("dpi") or True), \
          mock.patch.object(_cleaner_mod, "is_admin",
                           side_effect=lambda: call_log.append("admin") or True), \
-         mock.patch.object(_cleaner_mod, "TK_AVAILABLE", False), \
+         mock.patch.object(_cleaner_mod, "_tk_present", return_value=False), \
          mock.patch.object(_cleaner_mod, "_has_stdin", return_value=True), \
          mock.patch.object(_cleaner_mod, "run_cli"):
         _cleaner_mod.main()
