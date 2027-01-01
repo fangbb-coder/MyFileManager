@@ -26,6 +26,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import contextlib
+
 import cleaner
 import machine_profile as mp
 
@@ -33,6 +35,7 @@ import machine_profile as mp
 # 需要打桩的模块级名字(保护档案状态、删除策略状态)改在归属模块上打补丁。
 # 断言一字未改,只跟随符号位置。
 from engine import targets as engine_targets
+from engine import winapi as engine_winapi
 
 
 # ====================== 公共工具 ======================
@@ -67,19 +70,23 @@ class _FakeTrash:
 
 class _BaseTest(unittest.TestCase):
     def setUp(self):
-        cleaner._DELETE_MODE = cleaner.DELETE_MODE_TRASH
+        # 批次 4:会话内删除策略状态随实现搬到 engine.targets
+        engine_targets._DELETE_MODE = engine_targets.DELETE_MODE_TRASH
         self.tmp = Path(tempfile.mkdtemp(prefix="p0_"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.addCleanup(setattr, cleaner, "_DELETE_MODE", cleaner.DELETE_MODE_TRASH)
+        self.addCleanup(setattr, engine_targets, "_DELETE_MODE",
+                        engine_targets.DELETE_MODE_TRASH)
 
     def trash_env(self, fake: _FakeTrash):
-        """模拟 Windows:有回收站,并替换回收站 API。"""
-        return mock.patch.multiple(
-            cleaner,
-            trash_supported=mock.Mock(return_value=True),
-            move_to_recycle_bin=fake.one,
-            move_to_recycle_bin_batch=fake.many,
-        )
+        """模拟 Windows:有回收站,并替换回收站 API(平台接口在 engine 层打桩)。"""
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(
+            engine_targets, "trash_supported", mock.Mock(return_value=True)))
+        stack.enter_context(mock.patch.object(
+            engine_winapi, "move_to_recycle_bin", fake.one))
+        stack.enter_context(mock.patch.object(
+            engine_winapi, "move_to_recycle_bin_batch", fake.many))
+        return stack
 
 
 # ====================== 1. 唯一删除入口 ======================
@@ -158,7 +165,7 @@ class DeleteEntryTests(_BaseTest):
 
     def test_blocked_protected_names(self):
         target = _write(self.tmp / "cache" / "desktop.ini")
-        with mock.patch.object(cleaner, "trash_supported", return_value=False):
+        with mock.patch.object(engine_targets, "trash_supported", return_value=False):
             res = cleaner.delete_one(target, policy=cleaner.DeletePolicy.PURGE)
         self.assertEqual("系统保护文件名", res.reason)
         self.assertTrue(target.exists())
@@ -182,7 +189,7 @@ class DeleteEntryTests(_BaseTest):
         boom = mock.Mock(side_effect=RuntimeError("boom"))
         with mock.patch.object(cleaner._mp, "is_protected", boom), \
                 mock.patch.object(cleaner._mp, "is_allowlisted", boom), \
-                mock.patch.object(cleaner, "trash_supported", return_value=False):
+                mock.patch.object(engine_targets, "trash_supported", return_value=False):
             reason = cleaner.delete_block_reason(str(target))
             res = cleaner.delete_one(target, policy=cleaner.DeletePolicy.PURGE)
         self.assertIn(reason, ("本机保护前缀", "保护判定失败(保守)"))
@@ -217,7 +224,7 @@ class DeleteEntryTests(_BaseTest):
         root = self.tmp / "appcache2"
         keep = _write(root / "sub" / ".env", 8)
         junk = _write(root / "sub" / "blob.bin", 16)
-        with mock.patch.object(cleaner, "trash_supported", return_value=False):
+        with mock.patch.object(engine_targets, "trash_supported", return_value=False):
             res = cleaner.delete_one(root, policy=cleaner.DeletePolicy.PURGE)
         self.assertEqual("purge", res.method)
         self.assertFalse(junk.exists())
@@ -241,7 +248,7 @@ class DeleteEntryTests(_BaseTest):
     def test_dry_run_changes_nothing(self):
         root = self.tmp / "dry"
         f = _write(root / "x.bin", 12)
-        with mock.patch.object(cleaner, "trash_supported", return_value=False):
+        with mock.patch.object(engine_targets, "trash_supported", return_value=False):
             res = cleaner.delete_one(
                 root, policy=cleaner.DeletePolicy.PURGE,
                 ctx=cleaner.DeleteContext(dry_run=True),
@@ -495,7 +502,7 @@ class RecycleWaitTests(_BaseTest):
 
 class PolicyTextTests(unittest.TestCase):
     def test_action_text_follows_policy(self):
-        with mock.patch.object(cleaner, "trash_supported", return_value=True):
+        with mock.patch.object(engine_targets, "trash_supported", return_value=True):
             self.assertIn("回收站", cleaner.delete_action_text(cleaner.DELETE_MODE_TRASH))
             purge_text = cleaner.delete_action_text(cleaner.DELETE_MODE_PERMANENT)
         self.assertIn("永久删除", purge_text)

@@ -18,7 +18,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # 扫描范围:生产代码(不含 _archive 历史源码、tests 自身、打包产物)
-PRODUCTION_DIRS = ("ui",)
+# 批次 4 engine 拆分后,删除原语落在 engine/ 下,扫描范围必须同步覆盖,
+# 否则这条门禁会因为「找不到删除调用」而静默失效。
+PRODUCTION_DIRS = ("engine", "ui")
 PRODUCTION_FILES = (
     "cleaner.py", "fm_utils.py", "file_sync.py",
     "dir_compare.py", "machine_profile.py",
@@ -26,14 +28,14 @@ PRODUCTION_FILES = (
 
 # 删除入口内部的原语白名单:(文件, 所在函数, 被调用的方法名)
 ENTRY_PRIMITIVES = {
-    ("cleaner.py", "safe_remove_file", "unlink"),
-    ("cleaner.py", "atomic_copy", "remove"),          # 只清理自己写的临时文件
-    ("cleaner.py", "_delete_collected", "rmdir"),
-    ("cleaner.py", "_delete_collected", "rmtree"),
-    ("cleaner.py", "safe_remove_dir", "rmtree"),
-    ("cleaner.py", "_prune_empty_dirs", "rmdir"),
-    ("cleaner.py", "move_to_recycle_bin", "SHFileOperationW"),
-    ("cleaner.py", "move_to_recycle_bin_batch", "SHFileOperationW"),
+    ("engine/fs_ops.py", "safe_remove_file", "unlink"),
+    ("engine/fs_ops.py", "atomic_copy", "remove"),     # 只清理自己写的临时文件
+    ("engine/fs_ops.py", "_delete_collected", "rmdir"),
+    ("engine/fs_ops.py", "_delete_collected", "rmtree"),
+    ("engine/fs_ops.py", "safe_remove_dir", "rmtree"),
+    ("engine/fs_ops.py", "_prune_empty_dirs", "rmdir"),
+    ("engine/winapi.py", "move_to_recycle_bin", "SHFileOperationW"),
+    ("engine/winapi.py", "move_to_recycle_bin_batch", "SHFileOperationW"),
 }
 
 DELETING_ATTRS = {"unlink", "remove", "rmdir", "rmtree", "SHFileOperationW"}
