@@ -705,3 +705,40 @@ python tests/test_all.py                    # 70 passed, 4 failed（改前 68/4�
 - 改名与门禁都与平台无关，Linux 结论可直接沿用；
 - 但「双主题切换下主/危险按钮白字仍为白色」只在桩上验证了判定逻辑，真实 `tk.Button` 渲染仍需 Windows 实机确认
   （沿用 §8-B 清单第 5、6 项）。
+
+## 17. Windows 实机验证问题修复（2027-01-01，`a5a33f7` 之后）
+
+> 实机跑 `tests/test_all.py` 与 `build.bat` 暴露的 3 个问题。只改测试与构建脚本，不动产品引擎。
+
+### 17.1 `main() DPI 优先于 admin` 用例卡死（拉起真 GUI）
+
+- 原因：用例 mock 的是 `_cleaner_mod.TK_AVAILABLE`，而 `main()` 已改用 `_tk_present()` 判定；
+  mock 失效后在 Windows 桌面环境会真的 `MainWindow().run()` 进 mainloop，测试进程不退出。
+- 修复：改 mock `_cleaner_mod._tk_present` 返回 `False`，`main()` 走 CLI 分支（`run_cli` 已被 mock）。
+- 结论：`tests/test_all.py` 可完整跑完，不再挂起、不弹窗。
+
+### 17.2 「并发删 1000 文件」断言过时（默认已是回收站）
+
+- 原因：默认策略是回收站，文件移入回收站时字节计入 `recycled`、`freed=0`；
+  原断言 `freed == 1024000` 恒失败。且 `_remove_files_concurrent` 只回传 `(removed, freed)`，测试看不到 `recycled`。
+- 修复：用例改走统一入口 `delete_paths(...)` 取完整统计，断言
+  `removed == 1000 and freed + recycled == 1024000`，同时接受回收站与永久删除语义，并在 PASS 行打印实际模式。
+- `safe_remove_dir(parallel=True)` 那条用例语义就是永久删除（`mode=DELETE_MODE_PERMANENT`），断言不变。
+
+### 17.3 `build.bat` 收尾报 `The directory is not empty.`（残留 `C:\fm_build_tmp\dist`）
+
+- 原因：刚生成的 exe 常被杀软扫描/延迟释放句柄占用，`rmdir /s /q` 直接失败；且失败会让构建看起来出错、下次构建带着旧 `dist` 起跑。
+- 修复：开头与收尾都改成「先 `del /f /s /q` 去只读文件 → 再 `rmdir /s /q` → 等 2 秒重试一次」，
+  输出全部重定向；仍失败只打印提示（可稍后手动删），脚本统一 `exit /b 0`。开头清理会把残留 `dist` 里的旧 exe 一并删掉，不会把上次产物当成本次产物。
+- 附带坑：`build.bat` 里的中文 `echo` 在 **LF 行尾 + UTF-8** 下会被 cmd 按字节切坏
+  （出现 `'清掉' is not recognized` 之类报错，xcopy/清理行被吞）。本仓库 `core.autocrlf=true`，
+  `build.bat` 必须保持 **CRLF**；用编辑器改写后请确认行尾未被改成 LF。
+
+### 17.4 验收（Windows 11 实机）
+
+```
+python -m unittest discover -s tests -t .   # Ran 105 tests ... OK
+python tests/test_all.py                    # 74 passed, 0 failed
+build.bat                                    # exit 0, C:\fm_build_tmp 已删除, dist\文件管理大师V1.0.exe 重新生成
+```
+
